@@ -3,10 +3,11 @@
 // outflow, directivity, dense scattering environments, action sounds and a recording chain.
 //
 // Build: g++ -std=c++20 -O3 -march=native -pthread -o gunsound gunsound_prototype.cpp
-// Run:   ./gunsound OUT_DIR [gun|all] [environment|all] [position|all] [seed]
+// Run:   ./gunsound OUT_DIR [gun|all] [environment|all] [position|all] [seed] [variants]
 //
 // Writes OUT_DIR/<gun>_<environment>_<position>_{natural,produced}.wav (finished stereo mixes) and dry mono layers
-// OUT_DIR/<gun>_dry_{blast,jet,action}.wav. All 48 kHz, 32-bit float.
+// OUT_DIR/<gun>_dry_{blast,jet,action}.wav. All 48 kHz, 32-bit float. Extra variants of a shot end in _v2, _v3, ...
+// Full-auto guns also get a 10-round burst, OUT_DIR/<gun>_<environment>_<position>_burst_<mix>.wav.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -48,15 +49,21 @@ struct Gun {
     Action action;
     double action_size;                          // 1 = rifle-sized moving parts
     double bullet_length;
+    double rounds_per_minute = 0;                // 0 = not full auto
+    double brake = 0;                            // 0..1, how much a muzzle brake turns the blast sideways and back
 };
 
 const std::vector<Gun> kGuns = {
     {"rifle_308",    7.82e-3, 0.559, 3.50e-6, 2.85e-3, 10.9e-3, 790, 25e6, Action::Manual, 1.0, 31e-3},
-    {"carbine_556",  5.70e-3, 0.340, 1.90e-6, 1.68e-3,  4.0e-3, 880, 25e6, Action::Gas,    0.8, 23e-3},
-    {"sniper_50",   12.95e-3, 1.000, 18.0e-6, 15.0e-3, 42.8e-3, 860, 25e6, Action::Gas,    1.8, 58e-3},
+    {"carbine_556",  5.70e-3, 0.340, 1.90e-6, 1.68e-3,  4.0e-3, 880, 25e6, Action::Gas,    0.8, 23e-3, 800},
+    {"sniper_50",   12.95e-3, 1.000, 18.0e-6, 15.0e-3, 42.8e-3, 860, 25e6, Action::Gas,    1.8, 58e-3, 0, 1},
     {"shotgun_12",  18.50e-3, 0.660, 8.00e-6, 1.70e-3, 35.0e-3, 400,  4e6, Action::Manual, 1.1, 18e-3},
     {"pistol_9mm",   9.02e-3, 0.095, 0.60e-6, 0.40e-3,  8.0e-3, 360, 12e6, Action::Slide,  0.6, 15e-3},
     {"pistol_45",   11.48e-3, 0.108, 1.00e-6, 0.42e-3, 14.9e-3, 255,  8e6, Action::Slide,  0.75, 17e-3},
+    {"rifle_ak",     7.87e-3, 0.370, 2.00e-6, 1.60e-3,  8.0e-3, 715, 25e6, Action::Gas,    1.0,  26e-3, 640},
+    {"smg_9mm",      9.02e-3, 0.205, 0.60e-6, 0.40e-3,  8.0e-3, 400, 12e6, Action::Slide,  0.7,  15e-3, 800},
+    {"gpmg_762",     7.82e-3, 0.580, 3.50e-6, 2.95e-3,  9.5e-3, 840, 25e6, Action::Gas,    1.3,  29e-3, 720},
+    {"hmg_50",      12.95e-3, 1.040, 18.0e-6, 15.0e-3, 42.8e-3, 870, 25e6, Action::Gas,    2.2,  58e-3, 520},
 };
 
 // ---------------------------------------------------------------- stage 1: interior ballistics
@@ -339,8 +346,10 @@ double length(Vec a) { return std::sqrt(dot(a, a)); }
 
 // Gain relative to the all-round blast, in dB, from Maher and Routh's .308 and 9 mm recordings around the gun:
 // about 20 dB louder in front than behind, and duller behind.
-double directivity(double degrees) {
-    static constexpr double a[] = {0, 30, 60, 90, 120, 150, 180}, d[] = {6, 6, 5, 0, -4, -10, -14};
+double directivity(double degrees, double brake) {
+    static constexpr double a[] = {0, 30, 60, 90, 120, 150, 180}, bare[] = {6, 6, 5, 0, -4, -10, -14}, braked[] = {3, 4, 6, 6, 4, 0, -4};
+    double d[7];
+    for (int i = 0; i < 7; ++i) d[i] = bare[i] + brake * (braked[i] - bare[i]);
     for (int i = 0; i < 6; ++i)
         if (degrees <= a[i + 1]) return std::pow(10, (d[i] + (d[i + 1] - d[i]) * (degrees - a[i]) / 30) / 20);
     return std::pow(10, d[6] / 20);
@@ -359,14 +368,14 @@ struct Response {
 
 class Scene {
 public:
-    Scene(double seconds, Vec gun, Vec ear, bool directional) : gun_(gun), ear_(ear), directional_(directional) {
+    Scene(double seconds, Vec gun, Vec ear, bool directional, double brake) : gun_(gun), ear_(ear), directional_(directional), brake_(brake) {
         for (auto& k : r_.trains) for (auto& s : k) for (auto& d : s) for (auto& e : d) e.assign(size_t(seconds * kRate), 0.0);
     }
     // A reflection leaving the gun towards `out`, arriving from `in`, after travelling `path` metres.
     void add(Size size, Vec out, Vec in, double path, double gain, int take = 0) {
         const double angle = !directional_ ? 0 : std::acos(std::clamp(out.x / length(out), -1.0, 1.0)) * 180 / kPi;
-        const double dull = std::clamp((angle - 80) / 80, 0.0, 1.0);
-        if (directional_) gain *= directivity(angle);
+        const double dull = std::clamp((angle - 80) / 80, 0.0, 1.0) * (1 - 0.6 * brake_);
+        if (directional_) gain *= directivity(angle, brake_);
         const double il = length(in);
         for (int ear = 0; ear < 2; ++ear) {  // spaced, angled microphone pair
             const double side = ear ? -1 : 1;
@@ -401,6 +410,7 @@ public:
 private:
     Vec gun_, ear_;
     bool directional_;
+    double brake_;
     Response r_;
 };
 
@@ -463,8 +473,8 @@ struct Position { std::string name; Vec ear; };
 const std::vector<Position> kPositions = {
     {"front", {1.6, 1.8, 1.5}}, {"shooter", {-0.9, 0.12, 1.62}}, {"far", {95, 55, 1.6}}};
 
-Response environment(const std::string& name, Vec gun, Vec ear, bool directional, Rng& rng) {
-    Scene s(name == "dry" ? 0.5 : name == "valley" ? 5.0 : 3.5, gun, ear, directional);
+Response environment(const std::string& name, Vec gun, Vec ear, bool directional, double brake, Rng& rng) {
+    Scene s(name == "dry" ? 0.5 : name == "valley" ? 5.0 : 3.5, gun, ear, directional, brake);
     s.direct();
     if (name == "dry") return s.take();
     const double all = 2 * kPi;
@@ -541,16 +551,29 @@ Signal absorb(const Signal& x) {
     return y;
 }
 
-std::array<Signal, 2> place(const Takes& takes, const Response& r) {
+// The reflections as impulse responses, ready to be convolved with any number of shots.
+using Impulses = std::array<std::array<std::array<Signal, 2>, 2>, kTakes>;  // [take][dull][ear]
+
+Impulses impulses(const Response& r) {
+    Impulses out;
+    for (int k = 0; k < kTakes; ++k)
+        for (int d = 0; d < 2; ++d)
+            for (int ear = 0; ear < 2; ++ear) {
+                Signal ir = r.trains[k][Wall][d][ear];
+                const Signal trunk = one_pole_high(r.trains[k][Trunk][d][ear], 450), branch = one_pole_high(r.trains[k][Branch][d][ear], 1800);
+                for (size_t i = 0; i < ir.size(); ++i) ir[i] += trunk[i] + branch[i];
+                out[k][d][ear] = absorb(ir);
+            }
+    return out;
+}
+
+std::array<Signal, 2> place(const Takes& takes, const Impulses& ir) {
     std::array<Signal, 2> out;
     for (int k = 0; k < kTakes; ++k) {
         const Signal dull = filtered(takes[k], false, 1800);
         for (int ear = 0; ear < 2; ++ear)
             for (int d = 0; d < 2; ++d) {
-                Signal ir = r.trains[k][Wall][d][ear];
-                const Signal trunk = one_pole_high(r.trains[k][Trunk][d][ear], 450), branch = one_pole_high(r.trains[k][Branch][d][ear], 1800);
-                for (size_t i = 0; i < ir.size(); ++i) ir[i] += trunk[i] + branch[i];
-                const Signal y = convolve(d ? dull : takes[k], absorb(ir));
+                const Signal y = convolve(d ? dull : takes[k], ir[k][d][ear]);
                 if (out[ear].size() < y.size()) out[ear].resize(y.size(), 0.0);
                 for (size_t i = 0; i < y.size(); ++i) out[ear][i] += y[i];
             }
@@ -591,17 +614,25 @@ const std::vector<Recorder> kRecorders = {
     {"produced", 26, 4.0, 0.05, 0.11, 30, 5500, 7, 20},   // driven hard, tail pulled up, extra low end: the film and game sound
 };
 
-void record(std::array<Signal, 2>& x, const Recorder& r) {
+// The mixes were tuned on the .308. Anything louder than that hits the same microphone harder by `extra_db`: more
+// overload, a bigger body and tail behind the peak, and in the produced mix more low end.
+constexpr double kReferenceBlast = 5200;  // Pa at 1 m
+
+void record(std::array<Signal, 2>& x, const Recorder& r, double extra_db) {
+    // The produced mix is already near its limit, so there most of the extra goes into low end: more overload would
+    // flatten the attack and blur automatic fire.
+    const bool produced = r.weight_db > 0;
+    const double weight_db = produced ? r.weight_db + extra_db : 0, overload_db = r.overload_db + (produced ? 0.4 : 1) * extra_db;
     double peak = 0;
     for (auto& c : x) {
         c = filtered(std::move(c), true, r.high_pass);
-        if (r.weight_db > 0) {
+        if (weight_db > 0) {
             const Signal low = filtered(c, false, 140);
-            for (size_t i = 0; i < c.size(); ++i) c[i] += (std::pow(10, r.weight_db / 20) - 1) * low[i];
+            for (size_t i = 0; i < c.size(); ++i) c[i] += (std::pow(10, weight_db / 20) - 1) * low[i];
         }
         for (double v : c) peak = std::max(peak, std::fabs(v));
     }
-    const double drive = std::pow(10, r.overload_db / 20) / peak;
+    const double drive = std::pow(10, overload_db / 20) / peak;
     std::array<Biquad, 2> soften{Biquad::make(false, r.low_pass, kRate), Biquad::make(false, r.low_pass, kRate)};
     double level = 0;
     const double attack = std::exp(-1 / (0.0015 * kRate)), release = std::exp(-1 / (r.release * kRate)), threshold = r.threshold;
@@ -659,68 +690,123 @@ void trim_start(std::array<Signal, 2>& x) {
 
 std::mutex print_mutex;
 
-void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::vector<Position>& positions, const std::filesystem::path& dir, uint32_t seed) {
+double peak_of(const Signal& s) {
+    double p = 0;
+    for (double v : s) p = std::max(p, std::fabs(v));
+    return p;
+}
+
+void add_at(Signal& to, const Signal& from, size_t at, double gain = 1) {
+    if (to.size() < at + from.size()) to.resize(at + from.size(), 0.0);
+    for (size_t i = 0; i < from.size(); ++i) to[at + i] += gain * from[i];
+}
+
+// One simulated round. Every seed gives a slightly different charge, burn rate, jet and action.
+struct Shot { Takes takes; Signal blast, jet, action; Exit exit; };
+
+Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed) {
     Rng rng(seed * 7919 + uint32_t(std::hash<std::string>{}(g.name)));
-    const double A = kPi / 4 * g.bore * g.bore * 0.98;
-    const double burn = solve_burn(g, A) * (seed == 1 ? 1 : 1 + 0.015 * gaussian(rng));  // shot-to-shot variation
+    const double burn = nominal_burn * (seed == 1 ? 1 : 1 + 0.015 * gaussian(rng));
     Gun loaded = g;
     if (seed != 1) loaded.charge *= 1 + 0.01 * gaussian(rng);
-    const Exit ex = interior(loaded, A, burn);
-    const Flow flow = blast_flow(g, A, ex, 0.002, 0.030);
-    const Signal blast = decimate(flow.pressure_1m), jet = decimate(jet_noise(flow, A, rng)), action = action_sound(g, rng);
-    auto peak = [](const Signal& s) { double p = 0; for (double v : s) p = std::max(p, std::fabs(v)); return p; };
-    {
-        std::lock_guard lock(print_mutex);
-        printf("%-12s B %6.0f  chamber %4.0f MPa  velocity %4.0f m/s  muzzle %5.1f MPa  burned %3.0f%%  blast %5.0f Pa  jet %5.0f Pa (at 1 m)\n",
-               g.name.c_str(), burn, ex.peak_pressure / 1e6, ex.velocity, ex.pressure / 1e6, ex.burned * 100, peak(blast), peak(jet));
-    }
-    for (auto [label, layer] : {std::pair{"blast", &blast}, {"jet", &jet}, {"action", &action}}) {
-        const Signal n = normalized(*layer);
-        write_wav(dir / (g.name + "_dry_" + label + ".wav"), {&n});
-    }
+    Shot s;
+    s.exit = interior(loaded, A, burn);
+    const Flow flow = blast_flow(g, A, s.exit, 0.002, 0.030);
+    s.blast = decimate(flow.pressure_1m);
+    s.jet = decimate(jet_noise(flow, A, rng));
+    s.action = action_sound(g, rng);
     // Line up the jet just behind the shock: find where the blast reaches the 1 m probe.
     size_t onset = 0;
-    while (blast[onset] < 0.1 * peak(blast)) ++onset;
+    while (s.blast[onset] < 0.1 * peak_of(s.blast)) ++onset;
     onset = onset > 4 ? onset - 4 : 0;
-    Takes takes;
     constexpr std::array<double, kTakes> stretch = {1.0, 0.82, 1.17, 1.38};  // measured blast length varies this much with angle
     for (int k = 0; k < kTakes; ++k) {
-        const Signal noise = k ? decimate(jet_noise(flow, A, rng)) : jet;
-        takes[k].assign(noise.size(), 0.0);
+        const Signal noise = k ? decimate(jet_noise(flow, A, rng)) : s.jet;
+        s.takes[k].assign(noise.size(), 0.0);
         for (size_t i = 0; i < noise.size(); ++i) {
             const double at = onset + i / stretch[k];
             const size_t j = size_t(at);
-            if (j + 1 < blast.size()) takes[k][i] = blast[j] + (at - j) * (blast[j + 1] - blast[j]);
-            takes[k][i] += i > 6 ? noise[i - 6] : 0;
+            if (j + 1 < s.blast.size()) s.takes[k][i] = s.blast[j] + (at - j) * (s.blast[j + 1] - s.blast[j]);
+            s.takes[k][i] += i > 6 ? noise[i - 6] : 0;
         }
     }
+    return s;
+}
+
+struct Round { const Shot* shot; size_t start; };
+
+constexpr int kBurstRounds = 10;
+
+void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::vector<Position>& positions, const std::filesystem::path& dir, uint32_t seed, int variants) {
+    const double A = kPi / 4 * g.bore * g.bore * 0.98;
+    const double burn = solve_burn(g, A);
+    const bool automatic = g.rounds_per_minute > 0;
+    std::vector<Shot> shots;
+    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) shots.push_back(fire(g, A, burn, seed + i));
+    const Exit& ex = shots[0].exit;
+    const double blast_peak = peak_of(shots[0].blast), extra_db = std::max(0.0, 20 * std::log10(blast_peak / kReferenceBlast));
+    {
+        std::lock_guard lock(print_mutex);
+        printf("%-12s B %6.0f  chamber %4.0f MPa  velocity %4.0f m/s  muzzle %5.1f MPa  burned %3.0f%%  blast %5.0f Pa  jet %5.0f Pa (at 1 m)\n",
+               g.name.c_str(), burn, ex.peak_pressure / 1e6, ex.velocity, ex.pressure / 1e6, ex.burned * 100, blast_peak, peak_of(shots[0].jet));
+    }
+    auto suffix = [](int i) { return i ? "_v" + std::to_string(i + 1) : std::string(); };
+    for (int i = 0; i < variants; ++i)
+        for (auto [label, layer] : {std::pair{"blast", &shots[i].blast}, {"jet", &shots[i].jet}, {"action", &shots[i].action}}) {
+            const Signal n = normalized(*layer);
+            write_wav(dir / (g.name + "_dry_" + label + suffix(i) + ".wav"), {&n});
+        }
+
+    // What to render: each variant alone, then a burst that cycles through the variants with slightly uneven timing.
+    std::vector<std::pair<std::string, std::vector<Round>>> strings;
+    for (int i = 0; i < variants; ++i) strings.push_back({suffix(i), {{&shots[i], 0}}});
+    if (automatic) {
+        Rng rng(seed * 31 + 5);
+        std::vector<Round> burst;
+        const double interval = 60 / g.rounds_per_minute * kRate;
+        double at = 0;
+        for (int i = 0; i < kBurstRounds; ++i, at += interval * (1 + 0.015 * gaussian(rng))) burst.push_back({&shots[i % shots.size()], size_t(at)});
+        strings.push_back({"_burst", burst});
+    }
+
     const Vec muzzle{0, 0, 1.5};
     for (const auto& env : envs)
         for (const auto& pos : positions) {
-            if (env == "indoor" && pos.name == "far") continue;
-            Rng scene_rng(1234);  // the place stays the same between guns and shots
-            auto mix = place(takes, environment(env, muzzle, pos.ear, true, scene_rng));
-            // Action sounds come from just behind the muzzle and are only worth placing for close positions.
-            if (pos.name != "far") {
-                const double r = std::max(0.7, length(pos.ear - Vec{-0.5, 0, 1.5}));
-                for (int ear = 0; ear < 2; ++ear) {
-                    const size_t late = size_t(r / kSound * kRate) + ear * 5;
-                    for (size_t i = 0; i < action.size() && i + late < mix[ear].size(); ++i) mix[ear][i + late] += action[i] / r * (ear ? 0.8 : 1.0);
+            const bool far = pos.name == "far";
+            if (env == "indoor" && far) continue;
+            Rng scene_rng(1234), crack_rng(1234);  // the place stays the same between guns and shots
+            const Impulses scene = impulses(environment(env, muzzle, pos.ear, true, g.brake, scene_rng));
+            const Crack first = crack(g, ex.velocity, muzzle, pos.ear);
+            const bool cracks = far && first.audible;
+            Impulses crack_scene;
+            if (cracks) crack_scene = impulses(environment(env, first.from, pos.ear, false, 0, crack_rng));
+            for (const auto& [name, rounds] : strings) {
+                Takes takes;
+                Signal action, pulses;
+                for (const Round& r : rounds) {
+                    for (int k = 0; k < kTakes; ++k) add_at(takes[k], r.shot->takes[k], r.start);
+                    add_at(action, r.shot->action, r.start);
+                    if (const Crack c = crack(g, r.shot->exit.velocity, muzzle, pos.ear); cracks && c.audible) add_at(pulses, c.pulse, r.start + size_t(c.delay * kRate));
                 }
-            }
-            if (const Crack c = crack(g, ex.velocity, muzzle, pos.ear); c.audible && pos.name == "far") {
-                Rng crack_rng(1234);
-                const auto extra = place(Takes{c.pulse, c.pulse, c.pulse, c.pulse}, environment(env, c.from, pos.ear, false, crack_rng));
-                const size_t late = size_t(c.delay * kRate);
-                for (int ear = 0; ear < 2; ++ear)
-                    for (size_t i = 0; i < extra[ear].size() && i + late < mix[ear].size(); ++i) mix[ear][i + late] += extra[ear][i];
-            }
-            trim_start(mix);
-            if (env == "dry") mix[0].resize(size_t(0.5 * kRate)), mix[1].resize(size_t(0.5 * kRate));
-            for (const auto& rec : kRecorders) {
-                auto take = mix;
-                record(take, rec);
-                write_wav(dir / (g.name + "_" + env + "_" + pos.name + "_" + rec.name + ".wav"), {&take[0], &take[1]});
+                auto mix = place(takes, scene);
+                // Action sounds come from just behind the muzzle and are only worth placing for close positions.
+                if (!far) {
+                    const double r = std::max(0.7, length(pos.ear - Vec{-0.5, 0, 1.5}));
+                    for (int ear = 0; ear < 2; ++ear) add_at(mix[ear], action, size_t(r / kSound * kRate) + ear * 5, 1 / r * (ear ? 0.8 : 1.0));
+                }
+                if (cracks) {
+                    const auto extra = place(Takes{pulses, pulses, pulses, pulses}, crack_scene);
+                    for (int ear = 0; ear < 2; ++ear) add_at(mix[ear], extra[ear], 0);
+                }
+                const size_t longest = std::max(mix[0].size(), mix[1].size());
+                for (auto& c : mix) c.resize(longest, 0.0);
+                trim_start(mix);
+                if (env == "dry") for (auto& c : mix) c.resize(size_t(0.5 * kRate) + rounds.back().start);
+                for (const auto& rec : kRecorders) {
+                    auto take = mix;
+                    record(take, rec, extra_db);
+                    write_wav(dir / (g.name + "_" + env + "_" + pos.name + name + "_" + rec.name + ".wav"), {&take[0], &take[1]});
+                }
             }
         }
 }
@@ -728,18 +814,19 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { puts("usage: gunsound OUT_DIR [gun|all] [environment|all] [position|all] [seed]"); return 1; }
+    if (argc < 2) { puts("usage: gunsound OUT_DIR [gun|all] [environment|all] [position|all] [seed] [variants]"); return 1; }
     const std::filesystem::path dir = argv[1];
     const std::string gun = argc > 2 ? argv[2] : "all", env = argc > 3 ? argv[3] : "all";
     const std::string position = argc > 4 ? argv[4] : "all";
     const uint32_t seed = argc > 5 ? std::stoul(argv[5]) : 1;
+    const int variants = argc > 6 ? std::clamp(std::stoi(argv[6]), 1, 32) : 1;
     std::vector<Position> positions;
     for (auto& p : kPositions) if (position == "all" || position == p.name) positions.push_back(p);
     std::filesystem::create_directories(dir);
     std::vector<std::string> envs;
     for (auto& e : kEnvironments) if (env == "all" || env == e) envs.push_back(e);
     std::vector<std::thread> jobs;
-    for (auto& g : kGuns) if (gun == "all" || gun == g.name) jobs.emplace_back(render_gun, std::cref(g), std::cref(envs), std::cref(positions), std::cref(dir), seed);
+    for (auto& g : kGuns) if (gun == "all" || gun == g.name) jobs.emplace_back(render_gun, std::cref(g), std::cref(envs), std::cref(positions), std::cref(dir), seed, variants);
     if (jobs.empty() || envs.empty() || positions.empty()) { puts("unknown gun, environment or position"); return 1; }
     for (auto& j : jobs) j.join();
 }
