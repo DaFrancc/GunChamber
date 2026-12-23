@@ -31,7 +31,7 @@ h3{font-size:18px;margin:12px 0 4px}a{color:inherit;text-decoration-color:var(--
 <div class="band"><div class="in"><h1>Gunshot listening range</h1><p>Every shot is synthesized from gun settings, with no samples. Listen on headphones. The live style mixes every shot in your browser as you fire, the way a game would, so no two are the same. Switch to the finished files to compare. The game style makes every gun easy to recognize, and louder guns are louder. The realistic style is matched in loudness with real recordings, except the two .50s.</p></div></div>
 <div id="scope"><div class="in"><div id="now" aria-live="polite">Pick a gun and fire</div><canvas id="wave" role="img" aria-label="Waveform of the last shot"></canvas></div></div>
 <div class="band"><div class="in">
-<div class="fire"><button id="fire">Fire once</button><button id="auto">Hold for full auto</button><button id="burst">10-round burst</button><button id="near">Real, close mic</button><button id="mid">Real, further away</button><button id="realburst">Real burst</button></div>
+<div class="fire"><button id="fire">Fire once</button><button id="auto">Hold for full auto</button><button id="burst">10-round burst</button><button id="row">All ten guns in a row</button><button id="near">Real, close mic</button><button id="mid">Real, further away</button><button id="realburst">Real burst</button></div>
 <div id="picks"></div>
 <small id="note"></small>
 </div></div>
@@ -214,6 +214,17 @@ $("answers").onclick=e=>{
     $("ask").textContent=`${q.right} of 10 right in the ${pick("mix")[1].split(",")[0].toLowerCase()} style.`;$("result").textContent=q.wrong.length?"Mix-ups: "+q.wrong.join("; ")+".":"No mix-ups."},1300);
 };
 $("burst").onclick=()=>st.mix==="live"?live(st.gun,10,"Burst: "+title()):play(file(),key()+"_burst","Burst: "+title());
+// One shot from each gun, in the style, place and microphone chosen. Any other sound stops it.
+let row=0;
+$("row").onclick=async()=>{
+  if(row){row=0;turn++;hush();$("now").textContent="Stopped";$("row").textContent="All ten guns in a row";return}
+  const me=row=Math.random();$("row").textContent="Stop";
+  for(let i=0;i<names.length&&row===me;i++){
+    const g=names[i][0],text=`${i+1} of ${names.length}: ${short(g)}`,p=st.mix==="live"?live(g,1,text):play(file(g),key(),text),mine=turn;
+    await p;await new Promise(d=>setTimeout(d,2200));if(turn!==mine)break;
+  }
+  if(row===me){row=0;$("row").textContent="All ten guns in a row"}
+};
 $("near").onclick=()=>play("real_"+st.gun,"near","Real, close mic: "+pick("gun")[2]);
 $("mid").onclick=()=>play("real_"+st.gun,"mid","Real, further away: "+pick("gun")[2]);
 $("realburst").onclick=()=>play("real_"+st.gun,"burst","Real burst: "+pick("gun")[2]);
