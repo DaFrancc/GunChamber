@@ -17,7 +17,7 @@ void show(const std::string& what, std::vector<double> v) {
 
 int main() {
     const Vec muzzle{0, 0, 1.5}, ear = kPositions[0].ear;
-    const auto& character = kCharacters[6];  // the 5.56 carbine
+    const auto& character = *std::find_if(kCharacters.begin(), kCharacters.end(), [](const auto& c) { return c.gun == "carbine_556"; });
     const auto& settings = *std::find_if(kGuns.begin(), kGuns.end(), [&](auto& g) { return g.name == character.gun; });
     auto from = Clock::now();
     const LiveStage stage;

@@ -76,6 +76,7 @@ person: it says the guns differ enough, not that they sound good.
 - Swapping in a new echo cuts off the one that is ringing. It needs a crossfade. The web page has one, the C++ does not.
 - There is no limiter, so many loud guns at once can go past full scale.
 - When all 256 shots are playing, new ones are dropped rather than replacing the quietest.
+  Each gun firing at 800 rounds a minute uses about ten, so roughly 25 at once fill it.
 - The places are random stand-ins, not a real map. `Scene::add` takes one reflection at a time: direction out, direction
   in, distance travelled and strength.
 
@@ -100,8 +101,8 @@ One core of a 2.1 GHz server, 10.7 ms blocks, from `tools/bench_live.cpp` with t
 |---|---|
 | Nothing playing | 0.004 ms |
 | 1 gun at 800 rounds a minute | 0.05 ms |
-| 10 guns | 0.06 to 0.07 ms |
-| 50 guns | 0.08 to 0.09 ms |
+| 10 guns | 0.05 to 0.07 ms |
+| 50 guns | 0.07 to 0.09 ms |
 
 The slowest block in the last runs took 1.5 ms, and 3.7 ms in earlier ones on this shared server. Moving the listener
 takes about 30 ms on a background thread.
