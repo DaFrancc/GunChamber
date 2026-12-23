@@ -2014,10 +2014,10 @@ struct Direction {
 };
 struct Knob { const char* name; double Direction::*at; double low, high, normal; };
 const std::vector<Knob> kKnobs = {
-    {"punch",  &Direction::punch,  -6, 15, 0},     // dB on the first few milliseconds
+    {"punch",  &Direction::punch,  -20, 15, 0},    // dB on the first few milliseconds
     {"weight", &Direction::weight, -12, 15, 0},    // dB of low end, added after the overload so it cannot smother the rest
     {"length", &Direction::length, 0, 0.8, 0},     // seconds the burning gas lingers (down 20 dB); 0 = as simulated
-    {"fire",   &Direction::fire,   -15, 15, 0},    // dB of gas noise
+    {"fire",   &Direction::fire,   0, 30, 0},      // dB of gas noise. A real gun has so little that less is not heard
     {"bright", &Direction::bright, -12, 12, 0},    // dB of treble
     {"dirt",   &Direction::dirt,   -15, 15, 0},    // dB of overload
     {"film",   &Direction::film,   0, 1, 1},       // 0 = plain field recorder, 1 = film and game treatment
@@ -2029,7 +2029,7 @@ const std::vector<Knob> kKnobs = {
     {"barrel", &Direction::barrel, 0.3, 1.8, 1},   // times the normal length
     {"loud",   &Direction::loud,   -12, 6, 0},     // dB
     {"fall",   &Direction::fall,   0, 1, 0.5},     // how much quieter with distance: 1 is what really happens
-    {"air",    &Direction::air,    0, 5, 1.5},     // how much treble the air takes: 1 is what really happens
+    {"air",    &Direction::air,    0, 10, 1.5},    // how much treble the air takes: 1 is what really happens
 };
 
 // Reads "rifle_308 punch=6 weight=4". Whatever is not named stays normal.
@@ -2062,21 +2062,30 @@ public:
     // `metres` is the distance to the gun. 0 is the shooter's own ears.
     std::array<Signal, 2> render(const Gun& g, const Direction& d, const std::string& place, double metres, uint32_t seed = 1) {
         const Fired& fired = shot(g, d, seed);
-        facts = {fired.shot.exit.velocity, fired.shot.exit.pressure, peak_of(fired.shot.blast) * d.size};
+        const double blast = peak_of(fired.shot.blast);
+        facts = {fired.shot.exit.velocity, fired.shot.exit.pressure, blast * d.size};
         const double from = metres <= 0 ? 0.9 : metres;
         auto mix = room(place, metres, g.brake, d).place(layered(g, fired.shot, d));
+        // Changing the powder or the barrel is heard in full. Between guns the difference is squeezed.
+        double own_level = dimmed_;
+        if (d.powder != 1 || d.barrel != 1) {
+            Direction plain;
+            if (!normal_.count(g.name)) normal_[g.name] = peak_of(shot(g, plain, 1).shot.blast);
+            own_level += 13 * std::log10(blast / normal_[g.name]);
+        }
         trim_start(mix);
-        record_directed(mix, d, facts.blast, from);
+        record_directed(mix, d, facts.blast, from, own_level);
         trim_end(mix);
         return mix;
     }
 
 private:
     struct Fired { std::string key; Shot shot; };
-    struct Heard { std::string key; Impulses echoes; double direct; };
+    struct Heard { std::string key; Impulses echoes; double direct, dimmed; };
     std::vector<Fired> fired_;
     std::vector<Heard> heard_;
-    std::map<std::string, double> burns_;
+    std::map<std::string, double> burns_, normal_;  // each gun's burn, and the blast of its normal version
+    double dimmed_ = 0;                             // dB the air took from this place, against the normal setting
     std::optional<Room> room_;
     std::string room_key_;
 
@@ -2121,14 +2130,30 @@ private:
         if (!heard) {
             Rng rng(1234);  // the place stays the same between guns and shots
             if (heard_.size() >= 4) heard_.erase(heard_.begin());
-            heard_.push_back({key, impulses(scenery(place, muzzle, ear, true, brake, rng, skip).take(), skip, metres > 2.5 ? d.air : 1), (travel - skip) / kSound});
+            const Response scene = scenery(place, muzzle, ear, true, brake, rng, skip).take();
+            Impulses echoes = impulses(scene, skip, metres > 2.5 ? d.air : 1);
+            // The level is set afterwards, which would undo what the air takes, so measure that here.
+            const double normal = Direction().air;
+            const double dimmed = metres > 2.5 && d.air != normal ? 20 * std::log10(carried(echoes) / carried(impulses(scene, skip, normal))) : 0;
+            heard_.push_back({key, std::move(echoes), (travel - skip) / kSound, dimmed});
             heard = &heard_.back();
         }
+        dimmed_ = heard->dimmed;
         Impulses echoes = heard->echoes;
         if (d.echo != 0 || d.ring < 4) shape_tail(echoes, heard->direct, d.echo, d.ring < 4 ? d.ring : 0);
         room_.emplace(std::move(echoes));
         room_key_ = whole;
         return *room_;
+    }
+
+    // How much of a gunshot's middle and treble gets through.
+    static double carried(const Impulses& all) {
+        double energy = 0;
+        for (auto& take : all) for (auto& ear : take) {
+            const Signal heard = filtered(filtered(Signal(ear.begin(), ear.end()), true, 250), false, 2000);
+            for (double v : heard) energy += v * v;
+        }
+        return std::sqrt(energy) + 1e-12;
     }
 
     static Takes layered(const Gun& g, const Shot& s, const Direction& d) {
@@ -2176,7 +2201,7 @@ private:
         return out;
     }
 
-    static void record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres) {
+    static void record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres, double own_level) {
         const Recorder &plain = kRecorders[0], &movie = kRecorders[1];
         auto between = [&](double Recorder::*what) { return plain.*what + d.film * (movie.*what - plain.*what); };
         Recorder r{"directed", between(&Recorder::overload_db), between(&Recorder::ratio), between(&Recorder::threshold), between(&Recorder::release),
@@ -2194,7 +2219,7 @@ private:
             if (d.weight != 0) c = shelf(std::move(c), false, 130, d.weight);
         }
         // Bigger blasts are louder, by less than in reality. The middle of the sound sets the level: bass has energy, not loudness.
-        const double level = -16 + 7 * std::log10(blast / kReferenceBlast) + d.loud - d.fall * away;
+        const double level = -16 + 7 * std::log10(blast / kReferenceBlast) + d.loud - d.fall * away + own_level;
         round_off_peaks(mix, std::pow(10, level / 20) / std::max(1e-9, heard_level(mix, 0.005, 0.405)));
     }
 };

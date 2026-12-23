@@ -70,10 +70,10 @@ const db=v=>(v>0?'+':'')+v+' dB',times=v=>v.toFixed(2)+' ×',percent=v=>Math.rou
 // name: label, what turning it up does, step, how to write the value
 const GROUPS=[
 ['The shot',{
-punch:['Punch','How hard the very first instant hits',.5,db],
+punch:['Punch','How hard the very first instant hits. Softens far away',.5,db],
 weight:['Weight','Low end under the shot. The treble stays',.5,db],
 length:['Blast length','How long the burning gas keeps roaring',.01,v=>v?v.toFixed(2)+' s':'as simulated'],
-fire:['Gas noise','Rough hiss and tearing against the clean boom',.5,db],
+fire:['Gas noise','Adds rough tearing noise over the clean boom',.5,db],
 bright:['Brightness','Muffled to the left, sharp to the right',.5,db],
 dirt:['Overload','How hard it crushes the microphone',.5,db],
 film:['Film treatment','Plain field recorder to the left, film mix to the right',.05,percent],
@@ -87,9 +87,9 @@ powder:['Powder','More is faster and louder',.05,times]}],
 echo:['Echo level','',.5,db],
 ring:['Echo length','How soon the echo is gone',.1,v=>v>=4?'full':v.toFixed(1)+' s']}],
 ['Distance',{
-fall:['Fade with distance','100% is what really happens, 0% never gets quieter',.05,percent],
-air:['Air dulls the sound','1 × is what really happens',.1,v=>v.toFixed(1)+' ×']}]];
-const LABEL=Object.assign({},...GROUPS.map(g=>g[1]));
+fall:['Fade with distance','100% gets quieter as it really does, 0% never does',.05,percent],
+air:['Air dulls the sound','How much treble is lost on the way. 1 × is what really happens',.1,v=>v.toFixed(1)+' ×']}]];
+const LABEL=Object.assign({},...GROUPS.map(g=>g[1])),FAR=Object.keys(GROUPS.at(-1)[1]);
 let KNOBS,STARTS,S,worker,ask=0,waiting=new Map,cache=new Map,undo=[],ctx,playing=[],shown,busy=null,next=null,turn=0;
 
 // ---- state
@@ -121,7 +121,9 @@ function play(m,at=0,vary=0){const b=ctx.createBuffer(2,m.n,48000);for(const c o
  // each shot fades the one before it, so shots never pile up into distortion
  const t=ctx.currentTime+at;g.gain.setValueAtTime(v*.98,t);s.connect(g).connect(window.__out??=ctx.createGain());window.__out.connect(ctx.destination);s.start(t);const me={s,g};playing.push(me);s.onended=()=>{playing=playing.filter(q=>q!==me)};return m}
 async function one(vary){wake();const mine=++turn;try{const m=await sound();if(mine!==turn)return;stop();play(m,0,vary);show(m)}catch(e){fail(e)}}
-async function row(list,say){wake();const mine=++turn;stop();for(const[g,d]of list){try{const m=await sound(g,d);if(mine!==turn)return;const longest=Math.min(1.9,m.n/48000);play(m);draw(m);$('now').textContent=say(g,d);await new Promise(r=>setTimeout(r,longest*1000));if(mine!==turn)return;stop()}catch(e){return fail(e)}}refresh(false)}
+// The distance controls compare near with far, so that is what they play.
+const hear=n=>{if(!FAR.includes(n))return refresh(true);row([[S.gun,5],[S.gun,Math.max(100,S.dist)]],(g,d)=>GUNS[g]+', '+far(S.place==='urban'?Math.min(d,STREET):d).toLowerCase(),1.3)};
+async function row(list,say,most=1.9){wake();const mine=++turn;stop();for(const[g,d]of list){try{const m=await sound(g,d);if(mine!==turn)return;const longest=Math.min(most,m.n/48000);play(m);draw(m);$('now').textContent=say(g,d);await new Promise(r=>setTimeout(r,longest*1000));if(mine!==turn)return;stop()}catch(e){return fail(e)}}refresh(false)}
 const fail=e=>{$('now').textContent='That did not work: '+e.message};
 const far=d=>d?d+' m away':'At the gun';
 function show(m){draw(m);$('now').textContent=`${GUNS[S.gun]}, version ${S.at[S.gun]}. Bullet ${Math.round(m.facts[0])} m/s, ${Math.round(m.facts[1]/1e6)} MPa left at the muzzle.`}
@@ -137,14 +139,14 @@ const press=(id,on)=>$(id).setAttribute('aria-pressed',on);
 function build(){
  $('guns').innerHTML=Object.entries(GUNS).map(([g,n])=>`<button id="gun-${g}">${n}</button>`).join('');
  $('places').innerHTML=Object.entries(PLACES).map(([g,n])=>`<button id="place-${g}">${n}</button>`).join('');
- $('groups').innerHTML=GROUPS.map(([t,ks])=>`<section><h2>${t}</h2>${Object.entries(ks).map(([n,[l,why,step]])=>`<div class="k" id="k-${n}"><label for="${n}">${l}</label><button id="v-${n}" title="Back to normal"></button><input type="range" id="${n}" min="${KNOBS[n][0]}" max="${KNOBS[n][1]}" step="${step}">${why?`<span class="why">${why}</span>`:''}</div>`).join('')}</section>`).join('');
+ $('groups').innerHTML=GROUPS.map(([t,ks])=>`<section><h2>${t}</h2>${t==='Distance'?'<p class="why">These are heard from far away, so letting go plays the gun close by and then from far off.</p>':''}${Object.entries(ks).map(([n,[l,why,step]])=>`<div class="k" id="k-${n}"><label for="s-${n}">${l}</label><button id="v-${n}" title="Back to normal"></button><input type="range" id="s-${n}" min="${KNOBS[n][0]}" max="${KNOBS[n][1]}" step="${step}">${why?`<span class="why">${why}</span>`:''}</div>`).join('')}</section>`).join('');
  $('dist').min=0;$('dist').max=STEPS.length-1;$('dist').step=1;
  for(const g in GUNS)$('gun-'+g).onclick=()=>{S.gun=g;paint();one(0)};
  for(const p in PLACES)$('place-'+p).onclick=()=>{S.place=p;paint();one(0)};
- for(const n in LABEL){const e=$(n);let before=null;
+ for(const n in LABEL){const e=$('s-'+n);let before=null;
   e.oninput=()=>{before??=JSON.stringify(cur());cur()[n]=+e.value;paint();refresh(false)};
-  e.onchange=()=>{if(before!==null)remember(before);before=null;paint();if(S.auto)refresh(true)};
-  $('v-'+n).onclick=()=>{remember(JSON.stringify(cur()));cur()[n]=KNOBS[n][2];paint();if(S.auto)one(0);else refresh(false)}}
+  e.onchange=()=>{if(before!==null)remember(before);before=null;paint();if(S.auto)hear(n)};
+  $('v-'+n).onclick=()=>{remember(JSON.stringify(cur()));cur()[n]=KNOBS[n][2];paint();if(S.auto)hear(n);else refresh(false)}}
  $('dist').oninput=()=>{S.dist=STEPS[+$('dist').value];paint();refresh(false)};$('dist').onchange=()=>{if(S.auto)refresh(true)};
  $('fire').onclick=()=>one(1);$('auto').onchange=()=>{S.auto=$('auto').checked;save()};
  $('walk').onclick=()=>row(WALK.filter(d=>S.place!=='urban'||d<=STREET).map(d=>[S.gun,d]),(g,d)=>GUNS[g]+', '+far(d).toLowerCase());
@@ -163,7 +165,7 @@ async function copy(t){try{await navigator.clipboard.writeText(t);$('said').text
 let painted='';
 function paint(){const o=cur(),slot=S.at[S.gun];
  for(const g in GUNS)press('gun-'+g,g===S.gun);for(const p in PLACES)press('place-'+p,p===S.place);for(const s of'AB')press('slot'+s,s===slot);
- for(const n in LABEL){$(n).value=o[n];const v=$('v-'+n);v.textContent=LABEL[n][3](+(+o[n]).toFixed(3));v.setAttribute('aria-label',LABEL[n][0]+' back to normal, now '+v.textContent);$('k-'+n).classList.toggle('on',o[n]!==KNOBS[n][2])}
+ for(const n in LABEL){$('s-'+n).value=o[n];const v=$('v-'+n);v.textContent=LABEL[n][3](+(+o[n]).toFixed(3));v.setAttribute('aria-label',LABEL[n][0]+' back to normal, now '+v.textContent);$('k-'+n).classList.toggle('on',o[n]!==KNOBS[n][2])}
  $('k-spread').hidden=S.gun!=='shotgun_12_bird';$('k-spread').style.display=S.gun!=='shotgun_12_bird'?'none':'';
  $('dist').value=STEPS.indexOf(S.dist);$('metres').textContent=S.place==='urban'&&S.dist>STREET?STREET+' m (street end)':far(S.dist);$('dist').setAttribute('aria-valuetext',$('metres').textContent);
  $('auto').checked=S.auto;$('copyslot').textContent=slot==='A'?'Copy A over B':'Copy B over A';$('undo').disabled=!undo.length;
@@ -173,7 +175,7 @@ function paint(){const o=cur(),slot=S.at[S.gun];
 
 // ---- start
 async function start(kept){
- try{const r=await fetch('gunchamber.js');if(!r.ok)throw Error('the simulator file is missing');
+ try{const r=await fetch('gunchamber.js',{cache:'no-cache'});if(!r.ok)throw Error('the simulator file is missing');
   worker=new Worker(URL.createObjectURL(new Blob([await r.text(),'\n',JOB],{type:'text/javascript'})));
   worker.onerror=e=>fail(Error(e.message||'the simulator stopped'));
   worker.onmessage=e=>{const m=e.data;if(m.failed&&!m.id)return fail(Error(m.failed));
