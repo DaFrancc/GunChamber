@@ -9,13 +9,13 @@ How the live version works, what is worth borrowing for a game engine, and what 
 | `gunsound_prototype.cpp` | The whole simulator, the file export and the live playback. Build lines are at the top. |
 | `tools/bench_live.cpp` | Times loading, moving an echo, and each block of sound. |
 | `tools/export_live.cpp` | Writes the prepared guns and places for the web page. |
-| `web/live.js`, `web/index.html` | The same live mixing in a browser, and the listening page. |
+| `web/live.js`, `web/range.html` | The same live mixing in a browser, and the listening page. |
 
 To hear it in a browser:
 
     g++ -std=c++20 -O3 -march=native -fno-math-errno -fno-trapping-math -fopenmp-simd -pthread -o export_live tools/export_live.cpp
     ./export_live web
-    python3 -m http.server -d web
+    python3 -m http.server -d web        # then open /range.html
 
 Only the page's live style works this way. Its other styles need clips that are not in this repository.
 

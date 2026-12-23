@@ -1,5 +1,5 @@
-// Writes what web/index.html needs for its live style: live_<gun>.wav and place_<place>.wav (32-bit float, laid out as
-// web/live.js reads them), and prints the constants LIVE and SEND in web/index.html.
+// Writes what web/range.html needs for its live style: live_<gun>.wav and place_<place>.wav (32-bit float, laid out as
+// web/live.js reads them), and prints the constants LIVE and SEND in web/range.html.
 // Build: g++ -std=c++20 -O3 -march=native -fno-math-errno -fno-trapping-math -fopenmp-simd -pthread -o export_live tools/export_live.cpp
 // Run:   ./export_live web
 #define main gunsound_main

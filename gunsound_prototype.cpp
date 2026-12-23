@@ -11,6 +11,9 @@
 // The game style trades realism for guns that are easy to tell apart. It writes one mix, ..._game.wav,
 // without any action sounds.
 //
+// Run:   ./gunsound OUT_DIR recipe FILE [environment]
+// Renders sounds tuned on the workbench page. Every line of FILE is one recipe, such as "rifle_308 punch=6 weight=4".
+//
 // Position "assisi" writes parts for a game engine that places sounds itself, in OUT_DIR/<gun>/:
 //   shot_1.wav ...   mono and dry: no echo, distance, air or direction. The engine adds those.
 //   crack.wav        mono: the bullet's supersonic crack passing 10 m away. Its source is out along the bullet's path.
@@ -47,7 +50,10 @@ using Signal = std::vector<double>;
 using Rng = std::mt19937;
 
 double uniform(Rng& r) { return (r() + 0.5) / 4294967296.0; }
-double gaussian(Rng& r) { return std::sqrt(-2 * std::log(uniform(r))) * std::cos(2 * kPi * uniform(r)); }
+double gaussian(Rng& r) {
+    const double size = std::sqrt(-2 * std::log(uniform(r)));  // drawn in this order by every compiler
+    return size * std::cos(2 * kPi * uniform(r));
+}
 
 // ---------------------------------------------------------------- guns
 
@@ -569,7 +575,7 @@ struct Response {
 
 class Scene {
 public:
-    Scene(double seconds, Vec gun, Vec ear, bool directional, double brake) : gun_(gun), ear_(ear) {
+    Scene(double seconds, Vec gun, Vec ear, bool directional, double brake, double skip = 0) : gun_(gun), ear_(ear), skip_(skip) {
         for (auto& k : r_.trains) for (auto& s : k) s.assign(size_t(seconds * kRate), {});
         for (int i = 0; i <= kAngles; ++i) {
             const double angle = directional ? std::acos(std::clamp(2.0 * i / kAngles - 1, -1.0, 1.0)) * 180 / kPi : 0;
@@ -589,7 +595,7 @@ public:
         for (int ear = 0; ear < 2; ++ear) {  // spaced, angled microphone pair
             const double side = ear ? -1 : 1;
             const double toward = (in.x * ahead + side * in.y * aside) * il;
-            const double delay = std::max(0.0, (path - side * 0.085 * in.y * il) / kSound * kRate);
+            const double delay = std::max(0.0, (path - skip_ - side * 0.085 * in.y * il) / kSound * kRate);
             const size_t k = size_t(delay);
             if (k + 1 >= train.size()) continue;
             const double frac = delay - k, amp = gain * (0.65 + 0.35 * toward);
@@ -616,7 +622,7 @@ public:
         sort();
         constexpr int kBatch = 512;
         const float gx = gun_.x, gy = gun_.y, gz = gun_.z, ex = ear_.x, ey = ear_.y, ez = ear_.z;
-        const float ahead = std::cos(0.96), aside = std::sin(0.96), per_metre = kRate / kSound;
+        const float ahead = std::cos(0.96), aside = std::sin(0.96), per_metre = kRate / kSound, skip = skip_;
         std::array<std::array<float, kBatch>, 2> when, amp;
         std::array<float, kBatch> bright, dull;
         const std::array<float, 2>* table = by_angle_.data();
@@ -634,7 +640,7 @@ public:
                 const int cell = int(at);
                 const float in = 1 / n, front = ix * ahead * in, side = iy * aside * in, shift = 0.085f * iy * in;
                 bright[i] = gain * table[cell][0]; dull[i] = gain * table[cell][1];
-                when[0][i] = (path - shift) * per_metre; when[1][i] = (path + shift) * per_metre;
+                when[0][i] = (path - skip - shift) * per_metre; when[1][i] = (path - skip + shift) * per_metre;
                 amp[0][i] = 0.65f + 0.35f * (front + side); amp[1][i] = 0.65f + 0.35f * (front - side);
             }
             for (int i = 0; i < count; ++i) {
@@ -667,6 +673,7 @@ public:
 private:
     static constexpr int kAngles = 4096;
     Vec gun_, ear_;
+    double skip_;  // metres of travel left out at the start, so a distant shot needs no silence in front of it
     struct Thing { float x, y, z, level, per_loss, tall; uint32_t group; };
     // Neighbours in time end up next to each other, which keeps the echo buffers in the processor's cache.
     void sort() {
@@ -747,8 +754,8 @@ struct Position { std::string name; Vec ear; };
 const std::vector<Position> kPositions = {
     {"front", {1.6, 1.8, 1.5}}, {"shooter", {-0.9, 0.12, 1.62}}, {"far", {95, 55, 1.6}}};
 
-Scene scenery(const std::string& name, Vec gun, Vec ear, bool directional, double brake, Rng& rng) {
-    Scene s(name == "dry" ? 0.5 : name == "valley" ? 5.0 : 3.5, gun, ear, directional, brake);
+Scene scenery(const std::string& name, Vec gun, Vec ear, bool directional, double brake, Rng& rng, double skip = 0) {
+    Scene s(name == "dry" ? 0.5 : name == "valley" ? 5.0 : 3.5, gun, ear, directional, brake, skip);
     s.direct();
     if (name == "dry") return s;
     const double all = 2 * kPi;
@@ -806,15 +813,17 @@ using Impulses = std::array<std::array<Signal, 2>, kTakes>;  // [take][ear]
 
 // Air absorption grows with distance, so filter the response in overlapping blocks by arrival time. Both ears go
 // through one transform, as its real and imaginary part.
-void absorb(Impulses& all) {
+// `skip` is the travel left out of the response, and `thick` makes the air take more than it really does.
+void absorb(Impulses& all, double skip = 0, double thick = 1) {
     constexpr int N = 1024;
     Fft fft(N);
     std::array<float, N / 2> window;
     for (int i = 0; i < N / 2; ++i) window[i] = float(0.5 * (1 - std::cos(2 * kPi * i / (N / 2))));
     std::array<double, N / 2 + 1> gain, further;  // gain at this distance, and its change from one block to the next
     for (int k = 0; k <= N / 2; ++k) {
-        const double khz = k * kRate / N / 1000, db_per_m = 0.004 * khz + 0.00115 * khz * khz, hop = N / 4 / kRate * kSound;
-        gain[k] = further[k] = std::pow(10, -db_per_m * hop / 20);
+        const double khz = k * kRate / N / 1000, db_per_m = (0.004 * khz + 0.00115 * khz * khz) * thick, hop = N / 4 / kRate * kSound;
+        further[k] = std::pow(10, -db_per_m * hop / 20);
+        gain[k] = skip > 0 ? std::pow(10, -db_per_m * (hop + skip) / 20) : further[k];
     }
     const size_t length = all[0][0].size();
     Impulses y;
@@ -840,13 +849,13 @@ void absorb(Impulses& all) {
     }
     for (int take = 0; take < kTakes; ++take) for (int ear = 0; ear < 2; ++ear) {
         // The hop leaves the first quarter-block under-weighted, and that is the direct sound: pass it through untouched.
-        for (int i = 0; i < N / 4; ++i) y[take][ear][i] += all[take][ear][i] * (1 - window[i]);
+        if (skip <= 0) for (int i = 0; i < N / 4; ++i) y[take][ear][i] += all[take][ear][i] * (1 - window[i]);
         y[take][ear].resize(length);
     }
     all = std::move(y);
 }
 
-Impulses impulses(const Response& r) {
+Impulses impulses(const Response& r, double skip = 0, double thick = 1) {
     Impulses out;
     const double trunk = std::exp(-2 * kPi * 450 / kRate), branch = std::exp(-2 * kPi * 1800 / kRate);
     for (int take = 0; take < kTakes; ++take) {
@@ -866,7 +875,7 @@ Impulses impulses(const Response& r) {
             for (int ear = 0; ear < 2; ++ear) out[take][ear][i] = sum[ear] + soften[ear](sum[2 + ear]);
         }
     }
-    absorb(out);
+    absorb(out, skip, thick);
     return out;
 }
 
@@ -1178,8 +1187,11 @@ Signal join(const Signal& blast, size_t onset, const Signal& noise, double stret
 }
 
 // `alike`: most of the gas noise is the gun's own, so that its shots sound like one gun. Without it every shot is all new.
-Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed, bool quick = false, bool alike = false) {
-    Rng rng(seed * 7919 + uint32_t(std::hash<std::string>{}(g.name)));
+// `voice` picks the noise. Left at zero it comes from the gun's name, but differently with every standard library.
+Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed, bool quick = false, bool alike = false, uint32_t voice = 0) {
+    const bool portable = voice != 0;
+    if (!portable) voice = uint32_t(std::hash<std::string>{}(g.name));
+    Rng rng(seed * 7919 + voice);
     const double burn = nominal_burn * (seed == 1 ? 1 : 1 + 0.015 * gaussian(rng));
     Gun loaded = g;
     if (seed != 1) loaded.charge *= 1 + 0.01 * gaussian(rng);
@@ -1187,8 +1199,10 @@ Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed, bool quick
     s.exit = interior(loaded, A, burn);
     const Flow flow = blast_flow(g, A, s.exit, 0.002, 0.030, quick);
     s.blast = decimate(flow.pressure_1m);
-    Rng own(uint32_t(std::hash<std::string>{}(g.name)) + 77);
-    auto jet = [&] {
+    Rng own(voice + 77);
+    auto jet = [&, count = 0u]() mutable {
+        // One pulse more or less must not shift the numbers of every jet after it, or two compilers would disagree.
+        if (portable) { rng.seed(seed * 7919 + voice + ++count * 65537); own.seed(voice + count * 65537); }
         Signal fresh = decimate(jet_noise(flow, A, rng));
         if (!alike) return fresh;
         Signal same = decimate(jet_noise(flow, A, own));
@@ -1871,7 +1885,7 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
     const bool automatic = g.rounds_per_minute > 0;
     std::vector<Shot> shots;
     std::vector<std::future<Shot>> firing;
-    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) firing.push_back(std::async(std::launch::async, fire, std::cref(g), A, burn, seed + i, false, game));
+    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) firing.push_back(std::async(std::launch::async, fire, std::cref(g), A, burn, seed + i, false, game, 0u));
     for (auto& f : firing) shots.push_back(f.get());
     const Character* character = nullptr;
     if (game) {
@@ -1988,9 +2002,251 @@ void render_live(const std::filesystem::path& dir, const std::string& gun, const
     }
 }
 
+// ---------------------------------------------------------------- art direction
+
+// The creative choices, as things a person can turn while listening. With everything at its normal value the shot goes
+// through the realistic path untouched, so each control is a step away from a real gun rather than a replacement for one.
+struct Direction {
+    double powder = 1, barrel = 1, size = 1;                              // the gun: these change the simulation itself
+    double punch = 0, weight = 0, fire = 0, length = 0, bright = 0, dirt = 0, film = 1, spread = 0;  // the shot
+    double echo = 0, ring = 4;                                            // the place's answer
+    double loud = 0, fall = 0.5, air = 1.5;                               // how it changes with distance
+};
+struct Knob { const char* name; double Direction::*at; double low, high, normal; };
+const std::vector<Knob> kKnobs = {
+    {"punch",  &Direction::punch,  -6, 15, 0},     // dB on the first few milliseconds
+    {"weight", &Direction::weight, -12, 15, 0},    // dB of low end, added after the overload so it cannot smother the rest
+    {"length", &Direction::length, 0, 0.8, 0},     // seconds the burning gas lingers (down 20 dB); 0 = as simulated
+    {"fire",   &Direction::fire,   -15, 15, 0},    // dB of gas noise
+    {"bright", &Direction::bright, -12, 12, 0},    // dB of treble
+    {"dirt",   &Direction::dirt,   -15, 15, 0},    // dB of overload
+    {"film",   &Direction::film,   0, 1, 1},       // 0 = plain field recorder, 1 = film and game treatment
+    {"size",   &Direction::size,   0.5, 2, 1},     // the whole gun scaled up or down: lower and longer, or higher and shorter
+    {"spread", &Direction::spread, 0, 1, 0},       // shot pellets crackling on the front
+    {"echo",   &Direction::echo,   -24, 15, 0},    // dB of echo
+    {"ring",   &Direction::ring,   0.3, 4, 4},     // seconds until the echo is gone; 4 = as long as the place gives
+    {"powder", &Direction::powder, 0.5, 1.6, 1},   // times the normal charge
+    {"barrel", &Direction::barrel, 0.3, 1.8, 1},   // times the normal length
+    {"loud",   &Direction::loud,   -12, 6, 0},     // dB
+    {"fall",   &Direction::fall,   0, 1, 0.5},     // how much quieter with distance: 1 is what really happens
+    {"air",    &Direction::air,    0, 5, 1.5},     // how much treble the air takes: 1 is what really happens
+};
+
+// Reads "rifle_308 punch=6 weight=4". Whatever is not named stays normal.
+bool read_recipe(const std::string& text, std::string& gun, Direction& d) {
+    d = {};
+    gun.clear();
+    size_t at = 0;
+    while (at < text.size()) {
+        const size_t end = std::min(text.find_first_of(" \t\r\n,", at), text.size());
+        const std::string word = text.substr(at, end - at);
+        at = end + 1;
+        if (word.empty()) continue;
+        const size_t equals = word.find('=');
+        if (equals == std::string::npos) { if (!gun.empty()) return false; gun = word; continue; }
+        const Knob* knob = nullptr;
+        for (auto& k : kKnobs) if (word.compare(0, equals, k.name) == 0) knob = &k;
+        char* rest = nullptr;
+        const double value = std::strtod(word.c_str() + equals + 1, &rest);
+        if (!knob || rest == word.c_str() + equals + 1 || *rest || !std::isfinite(value)) return false;
+        d.*(knob->at) = std::clamp(value, knob->low, knob->high);
+    }
+    return std::any_of(kGuns.begin(), kGuns.end(), [&](auto& g) { return g.name == gun; });
+}
+
+// Renders directed shots, and keeps the slow parts (the gas, the place) until something that affects them changes.
+class Workbench {
+public:
+    struct Facts { double velocity = 0, muzzle_pressure = 0, blast = 0; } facts;
+
+    // `metres` is the distance to the gun. 0 is the shooter's own ears.
+    std::array<Signal, 2> render(const Gun& g, const Direction& d, const std::string& place, double metres, uint32_t seed = 1) {
+        const Fired& fired = shot(g, d, seed);
+        facts = {fired.shot.exit.velocity, fired.shot.exit.pressure, peak_of(fired.shot.blast) * d.size};
+        const double from = metres <= 0 ? 0.9 : metres;
+        auto mix = room(place, metres, g.brake, d).place(layered(g, fired.shot, d));
+        trim_start(mix);
+        record_directed(mix, d, facts.blast, from);
+        trim_end(mix);
+        return mix;
+    }
+
+private:
+    struct Fired { std::string key; Shot shot; };
+    struct Heard { std::string key; Impulses echoes; double direct; };
+    std::vector<Fired> fired_;
+    std::vector<Heard> heard_;
+    std::map<std::string, double> burns_;
+    std::optional<Room> room_;
+    std::string room_key_;
+
+    static uint32_t voice_of(const std::string& name) {  // the same with every compiler, unlike std::hash
+        uint32_t h = 2166136261u;
+        for (unsigned char c : name) h = (h ^ c) * 16777619u;
+        return h | 1;
+    }
+
+    const Fired& shot(const Gun& g, const Direction& d, uint32_t seed) {
+        char key[128];
+        snprintf(key, sizeof key, "%s %.3f %.3f %u", g.name.c_str(), d.powder, d.barrel, seed);
+        for (auto& f : fired_) if (f.key == key) return f;
+        // The powder burns the way it does in the real gun, so a shorter barrel really is slower and has more pressure left.
+        // Rounded, so that every compiler gets the same number and from it the same noise.
+        if (!burns_.count(g.name)) burns_[g.name] = std::round(solve_burn(g, area(g)) * 10) / 10;
+        Gun changed = g;
+        changed.charge *= d.powder;
+        changed.travel *= d.barrel;
+        if (fired_.size() >= 6) fired_.erase(fired_.begin());
+        fired_.push_back({key, fire(changed, area(g), burns_[g.name], seed, true, true, voice_of(g.name))});
+        return fired_.back();
+    }
+    static double area(const Gun& g) { return kPi / 4 * g.bore * g.bore * 0.98; }
+
+    Room& room(const std::string& place, double metres, double brake, const Direction& d) {
+        Vec ear = kPositions[metres <= 0 ? 1 : 0].ear;
+        if (metres > 2.5) {
+            // Streets and rooms are longer than they are wide.
+            if (place == "urban") { metres = std::min(metres, 130.0); ear = {std::sqrt(metres * metres - 4), 2, 1.6}; }
+            else if (place == "indoor") { metres = std::min(metres, 24.0); ear = {std::sqrt(metres * metres - 2.25), 1.5, 1.6}; }
+            else ear = {metres * std::cos(0.6), metres * std::sin(0.6), 1.6};
+        }
+        const Vec muzzle{0, 0, 1.5};
+        const double travel = length(ear - muzzle), skip = std::max(0.0, travel - 4);
+        char key[160];
+        snprintf(key, sizeof key, "%s %.1f %.1f %.2f", place.c_str(), metres <= 0 ? 0.0 : std::max(metres, 2.5), brake, metres > 2.5 ? d.air : 1.0);
+        const std::string whole = std::string(key) + " " + std::to_string(d.echo) + " " + std::to_string(d.ring);
+        if (room_ && room_key_ == whole) return *room_;
+        const Heard* heard = nullptr;
+        for (auto& h : heard_) if (h.key == key) heard = &h;
+        if (!heard) {
+            Rng rng(1234);  // the place stays the same between guns and shots
+            if (heard_.size() >= 4) heard_.erase(heard_.begin());
+            heard_.push_back({key, impulses(scenery(place, muzzle, ear, true, brake, rng, skip).take(), skip, metres > 2.5 ? d.air : 1), (travel - skip) / kSound});
+            heard = &heard_.back();
+        }
+        Impulses echoes = heard->echoes;
+        if (d.echo != 0 || d.ring < 4) shape_tail(echoes, heard->direct, d.echo, d.ring < 4 ? d.ring : 0);
+        room_.emplace(std::move(echoes));
+        room_key_ = whole;
+        return *room_;
+    }
+
+    static Takes layered(const Gun& g, const Shot& s, const Direction& d) {
+        Takes out;
+        Rng own(voice_of(g.name) + 5);
+        const double more_gas = std::pow(10, d.fire / 20);
+        for (int k = 0; k < kTakes; ++k) {
+            Signal x = s.takes[k];
+            if (d.fire != 0) for (size_t i = 6; i < x.size() && i - 6 < s.jets[k].size(); ++i) x[i] += (more_gas - 1) * s.jets[k][i - 6];
+            if (d.size != 1) x = slowed(x, d.size);
+            const double peak = std::max(1e-9, peak_of(x));
+            size_t front = 0;
+            while (front < x.size() && std::fabs(x[front]) < 0.1 * peak) ++front;
+            if (d.length > 0.01) {
+                // The gas keeps burning: copies of the gun's own jet, one after another, slowing down as it cools. Because it
+                // is made of the jet it has the gun's colour, and keeps some treble instead of becoming a rumble.
+                Signal body(size_t(2 * d.length * kRate) + 1, 0.0);
+                own.seed(voice_of(g.name) + 5 + k);
+                for (double t = 0; t < 1.6 * d.length; t += -std::log(uniform(own)) / 500) {
+                    const Signal& jet = s.jets[size_t(uniform(own) * kTakes) % kTakes];
+                    const double slow = d.size * (2.5 + 2.5 * t / d.length), level = gaussian(own) * std::pow(10, -t / d.length);
+                    const size_t at = size_t(t * kRate), n = std::min(size_t(jet.size() * slow), body.size() - at);
+                    for (size_t i = 0; i + 1 < n; ++i) {
+                        const double from = i / slow;
+                        const size_t j = size_t(from);
+                        if (j + 1 < jet.size()) body[at + i] += level * (jet[j] + (from - j) * (jet[j + 1] - jet[j]));
+                    }
+                }
+                body = filtered(std::move(body), false, 2400 / d.size);
+                double energy = 0;
+                const size_t early = std::min(body.size(), size_t(0.5 * d.length * kRate));
+                for (size_t i = 0; i < early; ++i) energy += body[i] * body[i];
+                add_at(x, body, front, 0.035 * peak * std::pow(10, d.fire / 40) / std::max(1e-9, std::sqrt(energy / early)));
+            }
+            if (d.spread > 0) {
+                // Pellets: many small cracks, thinning out. Smaller ones are shorter, so the sound tears instead of clicking.
+                for (int i = 0, n = int(20 + 60 * d.spread); i < n; ++i) {
+                    const size_t at = front + size_t((0.004 + 0.05 * d.spread) * kRate * std::pow(uniform(own), 1.7));
+                    const double wide = (0.05 + 0.10 * uniform(own)) / 1000 * kRate * d.size, level = (0.15 + 0.35 * uniform(own)) * d.spread * peak * (uniform(own) < 0.5 ? -1 : 1);
+                    for (int j = 0; j < 2 * wide && at + j < x.size(); ++j) x[at + j] += level * (1 - j / wide);
+                }
+            }
+            out[k] = std::move(x);
+        }
+        return out;
+    }
+
+    static void record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres) {
+        const Recorder &plain = kRecorders[0], &movie = kRecorders[1];
+        auto between = [&](double Recorder::*what) { return plain.*what + d.film * (movie.*what - plain.*what); };
+        Recorder r{"directed", between(&Recorder::overload_db), between(&Recorder::ratio), between(&Recorder::threshold), between(&Recorder::release),
+                   between(&Recorder::high_pass), between(&Recorder::low_pass), between(&Recorder::weight_db), between(&Recorder::finish_db)};
+        // Further away the blast no longer overloads anything, so the crushed attack gives way to a cleaner, rounder boom.
+        const double away = 20 * std::log10(std::max(1.0, metres / 2.4));
+        r.overload_db -= std::min(0.6 * r.overload_db, 0.4 * away);
+        r.finish_db -= std::min(0.5 * r.finish_db, 0.2 * away);
+        if (d.bright > 0) r.low_pass = std::min(16000.0, r.low_pass * std::pow(2, d.bright / 6));
+        record(mix, r, std::max(0.0, 20 * std::log10(blast / kReferenceBlast)), d.dirt);
+        const double punch = (std::pow(10, d.punch / 20) - 1) / (1 + metres / 60);
+        for (auto& c : mix) {
+            if (d.punch != 0) for (size_t i = size_t(0.004 * kRate), n = 0; i < c.size() && n < size_t(0.08 * kRate); ++i, ++n) c[i] *= 1 + punch * std::exp(-double(n) / (0.009 * kRate));
+            if (d.bright != 0) c = shelf(std::move(c), true, 2500, d.bright);
+            if (d.weight != 0) c = shelf(std::move(c), false, 130, d.weight);
+        }
+        // Bigger blasts are louder, by less than in reality. The middle of the sound sets the level: bass has energy, not loudness.
+        const double level = -16 + 7 * std::log10(blast / kReferenceBlast) + d.loud - d.fall * away;
+        round_off_peaks(mix, std::pow(10, level / 20) / std::max(1e-9, heard_level(mix, 0.005, 0.405)));
+    }
+};
+
+// Where to begin with a gun. The first is the simulation as it is. The others are suggestions.
+struct Start { const char *name, *recipe; };
+const std::vector<Start> kStarts = {
+    {"Realistic",   "rifle_308"},
+    {"Punchy",      "rifle_308 punch=7 weight=3 length=0.10 echo=2"},
+    {"Heavy",       "rifle_308 punch=4 weight=7 length=0.22 fire=4 size=1.2 dirt=3 echo=4"},
+    {"Realistic",   "sniper_50"},
+    {"Punchy",      "sniper_50 punch=8 weight=2 length=0.20 size=1.15 echo=4"},
+    {"Heavy",       "sniper_50 punch=5 weight=4 loud=-1 length=0.45 fire=5 size=1.45 bright=2 dirt=4 echo=7"},
+    {"Realistic",   "shotgun_12_bird"},
+    {"Punchy",      "shotgun_12_bird punch=6 weight=5 length=0.08 spread=0.4 echo=-4"},
+    {"Heavy",       "shotgun_12_bird punch=4 weight=8 length=0.16 spread=0.7 fire=6 size=1.25 dirt=4 echo=-2"},
+    {"Realistic",   "pistol_9mm"},
+    {"Punchy",      "pistol_9mm punch=8 weight=3 length=0.06 echo=-4"},
+    {"Heavy",       "pistol_9mm punch=5 weight=6 length=0.12 fire=3 size=1.15 dirt=3"},
+};
+
+// Position "recipe": one sound for each line of a file, at the distances a game needs.
+int render_recipes(const std::filesystem::path& dir, const std::string& file, const std::string& place) {
+    std::ifstream in(file);
+    if (!in) { printf("cannot open %s\n", file.c_str()); return 1; }
+    Workbench bench;
+    std::string line;
+    for (int number = 1; std::getline(in, line); ++number) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos || line[0] == '#') continue;
+        std::string gun;
+        Direction d;
+        if (!read_recipe(line, gun, d)) { printf("line %d is not a recipe: %s\n", number, line.c_str()); return 1; }
+        const Gun& g = *std::find_if(kGuns.begin(), kGuns.end(), [&](auto& x) { return x.name == gun; });
+        for (int metres : {0, 5, 25, 100, 300, 800}) {
+            if ((place == "urban" && metres > 130) || (place == "indoor" && metres > 24)) continue;
+            const auto mix = bench.render(g, d, place, metres);
+            write_wav(dir / (std::to_string(number) + "_" + gun + "_" + place + "_" + std::to_string(metres) + "m.wav"), {&mix[0], &mix[1]});
+        }
+        printf("%d %s: bullet %.0f m/s, %.0f MPa left at the muzzle, blast %.0f Pa at 1 m\n", number, gun.c_str(), bench.facts.velocity, bench.facts.muzzle_pressure / 1e6, bench.facts.blast);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 3 && std::string(argv[2]) == "recipe") {
+        std::filesystem::create_directories(argv[1]);
+        const std::string place = argc > 4 ? argv[4] : "field";
+        if (std::find(kEnvironments.begin(), kEnvironments.end(), place) == kEnvironments.end()) { puts("unknown environment"); return 1; }
+        return render_recipes(argv[1], argv[3], place);
+    }
     if (argc < 2) { puts("usage: gunsound OUT_DIR [gun|all] [environment|all] [position|all|assisi|live] [seed] [variants] [realistic|game]"); return 1; }
     const std::filesystem::path dir = argv[1];
     const std::string gun = argc > 2 ? argv[2] : "all", env = argc > 3 ? argv[3] : "all";
