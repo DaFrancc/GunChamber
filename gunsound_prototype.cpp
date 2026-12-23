@@ -2,7 +2,7 @@
 // Follows gunshot_prototype.cpp (stages 1 and 2) and adds what that one lacks: a jet derived from the simulated
 // outflow, directivity, dense scattering environments, action sounds and a recording chain.
 //
-// Build: g++ -std=c++20 -O3 -march=native -pthread -o gunsound gunsound_prototype.cpp
+// Build: g++ -std=c++20 -O3 -march=native -fno-math-errno -fno-trapping-math -fopenmp-simd -pthread -o gunsound gunsound_prototype.cpp
 // Run:   ./gunsound OUT_DIR [gun|all] [environment|all] [position|all|assisi] [seed] [variants] [realistic|game]
 //
 // Writes OUT_DIR/<gun>_<environment>_<position>_{natural,produced}.wav (finished stereo mixes) and dry mono layers
@@ -18,14 +18,16 @@
 // Shot and tail share one start time and are already balanced: played together at the same volume they make the full sound.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
-#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <future>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -48,6 +50,42 @@ double gaussian(Rng& r) { return std::sqrt(-2 * std::log(uniform(r))) * std::cos
 // ---------------------------------------------------------------- guns
 
 enum class Action { Manual, Slide, Gas };
+
+// Versions of exp, log, sin and tanh the compiler can run on several values at once. Good to about 1e-12.
+inline double fast_exp(double x) {
+    const double k = x * 1.4426950408889634 + 6755399441055744.0, n = k - 6755399441055744.0;
+    const double r = (x - n * 0.693147180369123816490) - n * 1.90821492927058770002e-10;
+    double p = 1.0 / 39916800;
+    for (double c : {1.0 / 3628800, 1.0 / 362880, 1.0 / 40320, 1.0 / 5040, 1.0 / 720, 1.0 / 120, 1.0 / 24, 1.0 / 6, 0.5, 1.0, 1.0}) p = p * r + c;
+    return p * std::bit_cast<double>((std::bit_cast<uint64_t>(k) + 1023) << 52);
+}
+inline double fast_log(double x) {
+    const uint64_t b = std::bit_cast<uint64_t>(x) - 0x3fe6a09e667f3bcdull;
+    const double n = std::bit_cast<double>(((b >> 52) ^ 0x800) | 0x4330000000000000ull) - (4503599627370496.0 + 2048);
+    const double m = std::bit_cast<double>((b & 0x000fffffffffffffull) + 0x3fe6a09e667f3bcdull), t = (m - 1) / (m + 1), z = t * t;
+    double p = 1.0 / 17;
+    for (double c : {1.0 / 15, 1.0 / 13, 1.0 / 11, 1.0 / 9, 1.0 / 7, 1.0 / 5, 1.0 / 3, 1.0}) p = p * z + c;
+    return n * 0.6931471805599453 + 2 * t * p;
+}
+inline double fast_sin_turns(double u) {  // sin(2 pi u)
+    const double k = 2 * u + 6755399441055744.0, x = (u - 0.5 * (k - 6755399441055744.0)) * 2 * kPi, z = x * x;
+    double p = -1.0 / 1307674368000.0;
+    for (double c : {1.0 / 6227020800.0, -1.0 / 39916800, 1.0 / 362880, -1.0 / 5040, 1.0 / 120, -1.0 / 6, 1.0}) p = p * z + c;
+    return std::bit_cast<double>(std::bit_cast<uint64_t>(x * p) ^ (std::bit_cast<uint64_t>(k) << 63));
+}
+inline double fast_tanh(double x) {
+    const double c = x > 20 ? 20 : x < -20 ? -20 : x;
+    return 1 - 2 / (fast_exp(2 * c) + 1);
+}
+// The same numbers as calling gaussian(r) n times.
+std::vector<double> gaussians(Rng& r, size_t n) {
+    std::vector<double> a(n), b(n);
+    for (size_t i = 0; i < n; ++i) { a[i] = uniform(r); b[i] = uniform(r); }
+    double *__restrict x = a.data(), *__restrict y = b.data();
+#pragma omp simd
+    for (size_t i = 0; i < n; ++i) x[i] = std::sqrt(-2 * fast_log(x[i])) * fast_sin_turns(y[i] + 0.25);
+    return a;
+}
 
 struct Gun {
     std::string name;
@@ -150,81 +188,112 @@ struct Flow {
     std::vector<Outflow> muzzle;   // state at the muzzle face at kHiRate
 };
 
+// The grid is even up to just past the 1 m probe, then stretches, so the far end is cheap and too distant to echo back.
+// Every loop is free of branches so the compiler can work on several cells at once.
 Flow blast_flow(const Gun& g, double A, const Exit& ex, double dx, double duration) {
     const double tube = g.travel + g.chamber / A * 0.35;  // chamber is wider than the bore, so shorter than V/A
-    const int nb = std::lround(tube / dx), n = nb + int(3.3 / dx);
+    const int nb = std::lround(tube / dx), even = nb + int(1.2 / dx);
+    std::vector<double> edge{-nb * dx};
+    for (int i = 1; i <= even; ++i) edge.push_back((i - nb) * dx);
+    for (double step = dx; edge.back() < 3.3;) edge.push_back(edge.back() + (step *= 1.04));
+    const int n = int(edge.size()) - 1;
     const double r0 = std::sqrt(A / (4 * kPi));
-    std::vector<double> face(n + 1), vol(n), q(n), mo(n), e(n), G(n), p(n), u(n), Gn(n);
-    std::vector<double> F0(n + 1), F1(n + 1), F2(n + 1), us(n + 1);
-    for (int i = 0; i <= n; ++i) {
-        const double x = (i - nb) * dx;
-        face[i] = x <= 0 ? A : 4 * kPi * (r0 + x) * (r0 + x);
-    }
+    // Cell i is stored at i + 1; the cells at both ends are ghosts: a closed breech and open air.
+    using Cell = float;
+    using V = std::vector<Cell>;
+    V face(n + 1), ivol(n + 2), idx(n + 2), q(n + 2), mo(n + 2), e(n + 2), G(n + 2), p(n + 2), u(n + 2), Gn(n + 2), sq(n + 2), su(n + 2), sp(n + 2);
+    V F0(n + 1), F1(n + 1), F2(n + 1), us(n + 1);
+    for (int i = 0; i <= n; ++i) face[i] = i <= nb ? A : 4 * kPi * (r0 + edge[i]) * (r0 + edge[i]);
     for (int i = 0; i < n; ++i) {
-        const double x = (i - nb) * dx;
         const bool in = i < nb;
-        vol[i] = in ? A * dx : 4 * kPi / 3 * (std::pow(r0 + x + dx, 3) - std::pow(r0 + x, 3));
+        idx[i + 1] = 1 / (edge[i + 1] - edge[i]);
+        ivol[i + 1] = 1 / (in ? A * dx : 4 * kPi / 3 * (std::pow(r0 + edge[i + 1], 3) - std::pow(r0 + edge[i], 3)));
         const double rho = in ? ex.density : 1.204, vel = in ? ex.velocity * (i + 0.5) / nb : 0;
         const double pr = in ? ex.pressure : kAtm;
-        G[i] = in ? 1 / (kGasGamma - 1) : 2.5;
-        q[i] = rho; mo[i] = rho * vel; e[i] = pr * G[i] + 0.5 * rho * vel * vel;
+        G[i + 1] = in ? 1 / (kGasGamma - 1) : 2.5;
+        q[i + 1] = rho; mo[i + 1] = rho * vel; e[i + 1] = pr * G[i + 1] + 0.5 * rho * vel * vel;
     }
-    auto minmod = [](double a, double b) { return a * b <= 0 ? 0.0 : (std::fabs(a) < std::fabs(b) ? a : b); };
-    auto slope = [&](const std::vector<double>& w, int i) {
-        return i > 0 && i < n - 1 ? 0.5 * minmod(w[i] - w[i - 1], w[i + 1] - w[i]) : 0.0;
-    };
     Flow out;
     const int samples = int(duration * kHiRate);
-    const int probe = nb + int(1.0 / dx);
+    const int probe = nb + int(1.0 / dx) + 1;
+    out.pressure_1m.reserve(samples + 1); out.muzzle.reserve(samples + 1);
     double t = 0, integral = 0, window_start = 0;
+    int live = std::min(n, nb + 16);  // cells past this are still untouched air
+    auto slopes = [](const Cell* __restrict w, Cell* __restrict d, int m) {
+        for (int i = 2; i < m; ++i) {
+            const Cell a = w[i] - w[i - 1], b = w[i + 1] - w[i], least = std::fabs(a) < std::fabs(b) ? a : b;
+            d[i] = a * b <= 0 ? Cell(0) : Cell(0.5) * least;
+        }
+    };
     while (int(out.pressure_1m.size()) < samples) {
-        double fastest = 0;
-        for (int i = 0; i < n; ++i) {
-            u[i] = mo[i] / q[i];
-            p[i] = std::max(1.0, (e[i] - 0.5 * mo[i] * u[i]) / G[i]);
-            fastest = std::max(fastest, std::fabs(u[i]) + std::sqrt((1 + 1 / G[i]) * p[i] / q[i]));
-        }
-        const double dt = 0.45 * dx / fastest;
-        for (int j = 0; j <= n; ++j) {
-            double rl = 0, ul = 0, pl = 0, gl = 0, rr = 0, ur = 0, pr = 0, gr = 0;
-            if (j > 0) { const int i = j - 1; rl = q[i] + slope(q, i); ul = u[i] + slope(u, i); pl = p[i] + slope(p, i); gl = G[i]; }
-            if (j < n) { rr = q[j] - slope(q, j); ur = u[j] - slope(u, j); pr = p[j] - slope(p, j); gr = G[j]; }
-            if (j == 0) { rl = rr; ul = -ur; pl = pr; gl = gr; }
-            if (j == n) { rr = rl; ur = ul; pr = pl; gr = gl; }
-            const double cl = std::sqrt((1 + 1 / gl) * pl / rl), cr = std::sqrt((1 + 1 / gr) * pr / rr);
-            const double Sl = std::min(ul - cl, ur - cr), Sr = std::max(ul + cl, ur + cr);
-            const double Ss = (pr - pl + rl * ul * (Sl - ul) - rr * ur * (Sr - ur)) / (rl * (Sl - ul) - rr * (Sr - ur));
-            const bool left = Ss >= 0;
-            const double R = left ? rl : rr, U = left ? ul : ur, P = left ? pl : pr, K = left ? gl : gr, S = left ? Sl : Sr;
-            const double E = P * K + 0.5 * R * U * U;
-            F0[j] = R * U; F1[j] = R * U * U + P; F2[j] = U * (E + P);
-            if (left ? S < 0 : S > 0) {
-                const double k = R * (S - U) / (S - Ss);
-                F0[j] += S * (k - R);
-                F1[j] += S * (k * Ss - R * U);
-                F2[j] += S * (k * (E / R + (Ss - U) * (Ss + P / (R * (S - U)))) - E);
+        const int m = live;
+        Cell fastest = 0;
+        {
+            const Cell *__restrict Q = q.data(), *__restrict M = mo.data(), *__restrict E = e.data(), *__restrict K = G.data();
+            Cell *__restrict U = u.data(), *__restrict P = p.data();
+#pragma omp simd reduction(max : fastest)
+            for (int i = 1; i <= m; ++i) {
+                U[i] = M[i] / Q[i];
+                const Cell raw = (E[i] - Cell(0.5) * M[i] * U[i]) / K[i];
+                P[i] = raw > Cell(1) ? raw : Cell(1);
+                const Cell speed = std::fabs(U[i]) + std::sqrt((1 + 1 / K[i]) * P[i] / Q[i]);
+                fastest = fastest > speed ? fastest : speed;
             }
-            us[j] = Ss;
         }
-        for (int i = 0; i < n; ++i) {
-            const double k = dt / vol[i];
-            const double gL = i ? G[i - 1] : G[i], gR = i < n - 1 ? G[i + 1] : G[i];
-            Gn[i] = G[i] - dt / dx * (std::max(us[i], 0.0) * (G[i] - gL) + std::min(us[i + 1], 0.0) * (gR - G[i]));
-            q[i] = std::max(1e-6, q[i] - k * (face[i + 1] * F0[i + 1] - face[i] * F0[i]));
-            mo[i] += -k * (face[i + 1] * F1[i + 1] - face[i] * F1[i]) + k * p[i] * (face[i + 1] - face[i]);
-            e[i] -= k * (face[i + 1] * F2[i + 1] - face[i] * F2[i]);
+        q[0] = q[1]; u[0] = -u[1]; p[0] = p[1]; G[0] = G[1];
+        q[m + 1] = q[m]; u[m + 1] = u[m]; p[m + 1] = p[m]; G[m + 1] = G[m];
+        slopes(q.data(), sq.data(), m); slopes(u.data(), su.data(), m); slopes(p.data(), sp.data(), m);
+        for (auto* d : {&sq, &su, &sp}) (*d)[m] = 0;
+        const Cell dt = Cell(0.45 * dx) / fastest;
+        {
+            const Cell *__restrict Q = q.data(), *__restrict W = u.data(), *__restrict P_ = p.data(), *__restrict K_ = G.data();
+            const Cell *__restrict dq = sq.data(), *__restrict du = su.data(), *__restrict dp = sp.data();
+            Cell *__restrict f0 = F0.data(), *__restrict f1 = F1.data(), *__restrict f2 = F2.data(), *__restrict fs = us.data();
+#pragma omp simd
+            for (int j = 0; j <= m; ++j) {
+                const Cell rl = Q[j] + dq[j], ul = W[j] + du[j], pl = P_[j] + dp[j], gl = K_[j];
+                const Cell rr = Q[j + 1] - dq[j + 1], ur = W[j + 1] - du[j + 1], pr = P_[j + 1] - dp[j + 1], gr = K_[j + 1];
+                const Cell cl = std::sqrt((1 + 1 / gl) * pl / rl), cr = std::sqrt((1 + 1 / gr) * pr / rr);
+                const Cell l1 = ul - cl, l2 = ur - cr, h1 = ul + cl, h2 = ur + cr;
+                const Cell Sl = l1 < l2 ? l1 : l2, Sr = h1 > h2 ? h1 : h2;
+                const Cell Ss = (pr - pl + rl * ul * (Sl - ul) - rr * ur * (Sr - ur)) / (rl * (Sl - ul) - rr * (Sr - ur));
+                const bool left = Ss >= 0;
+                const Cell R = left ? rl : rr, U = left ? ul : ur, P = left ? pl : pr, K = left ? gl : gr, S = left ? Sl : Sr;
+                const Cell E = P * K + Cell(0.5) * R * U * U, k = R * (S - U) / (S - Ss);
+                // The star state counts only when the wave on this side has crossed the face.
+                const Cell on = (left ? -S : S) > 0 ? S : Cell(0);
+                f0[j] = R * U + on * (k - R);
+                f1[j] = R * U * U + P + on * (k * Ss - R * U);
+                f2[j] = U * (E + P) + on * (k * (E / R + (Ss - U) * (Ss + P / (R * (S - U)))) - E);
+                fs[j] = Ss;
+            }
         }
-        G.swap(Gn);
+        {
+            const Cell *__restrict f0 = F0.data(), *__restrict f1 = F1.data(), *__restrict f2 = F2.data(), *__restrict fs = us.data(), *__restrict a = face.data();
+            const Cell *__restrict P = p.data(), *__restrict K = G.data(), *__restrict iv = ivol.data(), *__restrict ix = idx.data();
+            Cell *__restrict Q = q.data(), *__restrict M = mo.data(), *__restrict E = e.data(), *__restrict N = Gn.data();
+#pragma omp simd
+            for (int i = 1; i <= m; ++i) {
+                const Cell k = dt * iv[i], in = fs[i - 1] > 0 ? fs[i - 1] : Cell(0), back = fs[i] < 0 ? fs[i] : Cell(0);
+                N[i] = K[i] - dt * ix[i] * (in * (K[i] - K[i - 1]) + back * (K[i + 1] - K[i]));
+                const Cell rho = Q[i] - k * (a[i] * f0[i] - a[i - 1] * f0[i - 1]);
+                Q[i] = rho > Cell(1e-6) ? rho : Cell(1e-6);
+                M[i] += -k * (a[i] * f1[i] - a[i - 1] * f1[i - 1]) + k * P[i] * (a[i] - a[i - 1]);
+                E[i] -= k * (a[i] * f2[i] - a[i - 1] * f2[i - 1]);
+            }
+        }
+        std::copy(Gn.begin() + 1, Gn.begin() + m + 1, G.begin() + 1);
+        if (live < n && std::fabs(p[m - 6] - kAtm) > 1e-4) live = std::min(n, live + 16);
         // Average over each output sample, which also acts as the anti-alias filter.
         double left_dt = dt;
-        const double value = p[probe] - kAtm;
+        const double value = probe <= m ? p[probe] - kAtm : 0;
         while (left_dt > 0) {
             const double room = window_start + 1 / kHiRate - t;
             const double step = std::min(room, left_dt);
             integral += value * step; t += step; left_dt -= step;
             if (step == room) {
                 out.pressure_1m.push_back(integral * kHiRate);
-                out.muzzle.push_back({q[nb - 1], u[nb - 1], p[nb - 1], 1 + 1 / G[nb - 1]});
+                out.muzzle.push_back({q[nb], u[nb], p[nb], 1 + 1 / G[nb]});
                 integral = 0; window_start = out.pressure_1m.size() / kHiRate; t = window_start;
             }
         }
@@ -270,44 +339,57 @@ Signal jet_noise(const Flow& flow, double A, Rng& rng) {
 
 // ---------------------------------------------------------------- filters and FFT
 
-using Complex = std::complex<double>;
-
-void fft(std::vector<Complex>& a, bool inverse) {
-    const size_t n = a.size();
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) std::swap(a[i], a[j]);
+// Forward transform with real and imaginary parts in separate arrays (Stockham, radix 4): no reordering pass and simple
+// inner loops. Swapping the two arrays gives the inverse, unscaled.
+class Fft {
+public:
+    explicit Fft(size_t n) : n_(n), wr_(n), wi_(n), tr_(n), ti_(n) {
+        for (size_t i = 0; i < n; ++i) { wr_[i] = float(std::cos(2 * kPi * i / n)); wi_[i] = float(-std::sin(2 * kPi * i / n)); }
     }
-    std::vector<Complex> w(n / 2);
-    for (size_t i = 0; i < n / 2; ++i) w[i] = std::polar(1.0, (inverse ? 2 : -2) * kPi * double(i) / double(n));
-    for (size_t len = 2; len <= n; len <<= 1)
-        for (size_t i = 0; i < n; i += len)
-            for (size_t k = 0; k < len / 2; ++k) {
-                const Complex x = a[i + k], y = a[i + k + len / 2] * w[k * (n / len)];
-                a[i + k] = x + y; a[i + k + len / 2] = x - y;
+    size_t size() const { return n_; }
+    void operator()(std::vector<float>& re, std::vector<float>& im) {
+        size_t n = n_, s = 1;
+        for (; n >= 4; n /= 4, s *= 4) {
+            pass(n / 4, s, re.data(), im.data(), tr_.data(), ti_.data());
+            re.swap(tr_); im.swap(ti_);
+        }
+        if (n == 2) {
+            const float *__restrict a = re.data(), *__restrict b = im.data();
+            float *__restrict c = tr_.data(), *__restrict d = ti_.data();
+            for (size_t i = 0; i < s; ++i) {
+                c[i] = a[i] + a[i + s]; c[i + s] = a[i] - a[i + s];
+                d[i] = b[i] + b[i + s]; d[i + s] = b[i] - b[i + s];
             }
-    if (inverse) for (auto& v : a) v /= double(n);
-}
-
-Signal convolve(const Signal& a, const Signal& b) {
-    size_t n = 1;
-    while (n < a.size() + b.size()) n <<= 1;
-    std::vector<Complex> z(n);
-    for (size_t i = 0; i < a.size(); ++i) z[i].real(a[i]);
-    for (size_t i = 0; i < b.size(); ++i) z[i].imag(b[i]);
-    fft(z, false);
-    std::vector<Complex> r(n);
-    for (size_t i = 0; i < n; ++i) {  // both inputs are real, so one transform holds both spectra
-        const Complex p = z[i], q = std::conj(z[(n - i) & (n - 1)]);
-        r[i] = (p + q) * (p - q) * Complex(0, -0.25);
+            re.swap(tr_); im.swap(ti_);
+        }
     }
-    fft(r, true);
-    Signal out(a.size() + b.size());
-    for (size_t i = 0; i < out.size(); ++i) out[i] = r[i].real();
-    return out;
-}
+
+private:
+    void pass(size_t m, size_t s, const float* __restrict xr, const float* __restrict xi, float* __restrict yr, float* __restrict yi) const {
+        auto butterfly = [&](size_t p, size_t i) __attribute__((always_inline)) {
+            const float r1 = wr_[p * s], i1 = wi_[p * s], r2 = wr_[2 * p * s], i2 = wi_[2 * p * s], r3 = wr_[3 * p * s], i3 = wi_[3 * p * s];
+            const size_t a = i + s * p, b = a + s * m, c = b + s * m, d = c + s * m, o = i + 4 * s * p;
+            const float pr = xr[a] + xr[c], pi = xi[a] + xi[c], mr = xr[a] - xr[c], mi = xi[a] - xi[c];
+            const float qr = xr[b] + xr[d], qi = xi[b] + xi[d], jr = xi[d] - xi[b], ji = xr[b] - xr[d];
+            const float ur = mr - jr, ui = mi - ji, vr = pr - qr, vi = pi - qi, zr = mr + jr, zi = mi + ji;
+            yr[o] = pr + qr; yi[o] = pi + qi;
+            yr[o + s] = ur * r1 - ui * i1; yi[o + s] = ur * i1 + ui * r1;
+            yr[o + 2 * s] = vr * r2 - vi * i2; yi[o + 2 * s] = vr * i2 + vi * r2;
+            yr[o + 3 * s] = zr * r3 - zi * i3; yi[o + 3 * s] = zr * i3 + zi * r3;
+        };
+        if (s < 16) {
+            for (size_t i = 0; i < s; ++i)
+#pragma omp simd
+                for (size_t p = 0; p < m; ++p) butterfly(p, i);
+        } else {
+            for (size_t p = 0; p < m; ++p)
+#pragma omp simd
+                for (size_t i = 0; i < s; ++i) butterfly(p, i);
+        }
+    }
+    size_t n_;
+    std::vector<float> wr_, wi_, tr_, ti_;
+};
 
 struct Biquad {
     double b0, b1, b2, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
@@ -343,13 +425,6 @@ Signal shelf(Signal x, bool high, double fc, double db) {
 Signal filtered(Signal x, bool high, double fc, double rate = kRate) {
     Biquad f = Biquad::make(high, fc, rate);
     for (auto& v : x) v = f(v);
-    return x;
-}
-
-Signal one_pole_high(Signal x, double fc) {
-    const double a = std::exp(-2 * kPi * fc / kRate);
-    double low = 0;
-    for (auto& v : x) { low = a * low + (1 - a) * v; v -= low; }
     return x;
 }
 
@@ -423,31 +498,37 @@ enum Size { Wall, Trunk, Branch, kSizes };
 constexpr int kTakes = 4;
 using Takes = std::array<Signal, kTakes>;
 struct Response {
-    std::array<std::array<std::array<std::array<Signal, 2>, 2>, kSizes>, kTakes> trains;  // [take][size][dull][ear]
+    std::array<std::array<std::vector<std::array<float, 4>>, kSizes>, kTakes> trains;  // [take][size][sample][2 * dull + ear]
 };
 
 class Scene {
 public:
-    Scene(double seconds, Vec gun, Vec ear, bool directional, double brake) : gun_(gun), ear_(ear), directional_(directional), brake_(brake) {
-        for (auto& k : r_.trains) for (auto& s : k) for (auto& d : s) for (auto& e : d) e.assign(size_t(seconds * kRate), 0.0);
+    Scene(double seconds, Vec gun, Vec ear, bool directional, double brake) : gun_(gun), ear_(ear) {
+        for (auto& k : r_.trains) for (auto& s : k) s.assign(size_t(seconds * kRate), {});
+        for (int i = 0; i <= kAngles; ++i) {
+            const double angle = directional ? std::acos(std::clamp(2.0 * i / kAngles - 1, -1.0, 1.0)) * 180 / kPi : 0;
+            const double dull = std::clamp((angle - 80) / 80, 0.0, 1.0) * (1 - 0.6 * brake), gain = directional ? directivity(angle, brake) : 1;
+            by_angle_[i] = {gain * (1 - dull), gain * dull};
+        }
     }
     // A reflection leaving the gun towards `out`, arriving from `in`, after travelling `path` metres.
     void add(Size size, Vec out, Vec in, double path, double gain, int take = 0) {
-        const double angle = !directional_ ? 0 : std::acos(std::clamp(out.x / length(out), -1.0, 1.0)) * 180 / kPi;
-        const double dull = std::clamp((angle - 80) / 80, 0.0, 1.0) * (1 - 0.6 * brake_);
-        if (directional_) gain *= directivity(angle, brake_);
-        const double il = length(in);
+        const double at = (out.x / length(out) + 1) * 0.5 * kAngles;
+        const int cell = std::clamp(int(at), 0, kAngles - 1);
+        const double bright = by_angle_[cell][0] + (at - cell) * (by_angle_[cell + 1][0] - by_angle_[cell][0]);
+        const double dull = by_angle_[cell][1] + (at - cell) * (by_angle_[cell + 1][1] - by_angle_[cell][1]);
+        static const double ahead = std::cos(0.96), aside = std::sin(0.96);
+        const double il = 1 / length(in);
+        auto& train = r_.trains[take][size];
         for (int ear = 0; ear < 2; ++ear) {  // spaced, angled microphone pair
             const double side = ear ? -1 : 1;
-            const double toward = (in.x * std::cos(0.96) + side * in.y * std::sin(0.96)) / il;
-            const double delay = (path - side * 0.085 * in.y / il) / kSound * kRate;
-            const size_t k = size_t(std::max(0.0, delay));
-            const double frac = std::max(0.0, delay) - k, amp = gain * (0.65 + 0.35 * toward);
-            for (int d = 0; d < 2; ++d) {
-                Signal& t = r_.trains[take][size][d][ear];
-                const double w = amp * (d ? dull : 1 - dull);
-                if (k + 1 < t.size()) { t[k] += w * (1 - frac); t[k + 1] += w * frac; }
-            }
+            const double toward = (in.x * ahead + side * in.y * aside) * il;
+            const double delay = std::max(0.0, (path - side * 0.085 * in.y * il) / kSound * kRate);
+            const size_t k = size_t(delay);
+            if (k + 1 >= train.size()) continue;
+            const double frac = delay - k, amp = gain * (0.65 + 0.35 * toward);
+            train[k][ear] += float(amp * bright * (1 - frac)); train[k + 1][ear] += float(amp * bright * frac);
+            train[k][2 + ear] += float(amp * dull * (1 - frac)); train[k + 1][2 + ear] += float(amp * dull * frac);
         }
     }
     void direct() { const Vec d = ear_ - gun_; const double r = length(d); add(Wall, d, gun_ - ear_, r, 1 / std::max(r, 0.5)); }
@@ -468,9 +549,9 @@ public:
     Vec ear() const { return ear_; }
 
 private:
+    static constexpr int kAngles = 4096;
     Vec gun_, ear_;
-    bool directional_;
-    double brake_;
+    std::array<std::array<double, 2>, kAngles + 1> by_angle_;  // how much leaves the gun in each direction: [bright, dull]
     Response r_;
 };
 
@@ -581,55 +662,78 @@ Response environment(const std::string& name, Vec gun, Vec ear, bool directional
     return s.take();
 }
 
-// Air absorption grows with distance, so filter the response in overlapping blocks by arrival time.
-Signal absorb(const Signal& x) {
-    constexpr int N = 1024;
-    Signal y(x.size() + N, 0.0);
-    std::vector<Complex> b(N);
-    for (size_t at = 0; at < x.size(); at += N / 4) {
-        std::fill(b.begin(), b.end(), Complex{});
-        for (int i = 0; i < N / 2 && at + i < x.size(); ++i) b[i] = x[at + i] * 0.5 * (1 - std::cos(2 * kPi * i / (N / 2)));
-        fft(b, false);
-        const double metres = (at + N / 4) / kRate * kSound;
-        for (int k = 0; k <= N / 2; ++k) {
-            const double khz = k * kRate / N / 1000, db_per_m = 0.004 * khz + 0.00115 * khz * khz;
-            const double g = std::pow(10, -db_per_m * metres / 20);
-            b[k] *= g;
-            if (k && k < N / 2) b[N - k] *= g;
-        }
-        fft(b, true);
-        // Zero-phase gains ring slightly before the block; wrap-around is negligible at these slopes.
-        for (int i = 0; i < N * 3 / 4; ++i) y[at + i] += b[i].real();
-        for (int i = N * 3 / 4; i < N; ++i) if (at + i >= size_t(N)) y[at + i - N] += b[i].real();
-    }
-    // The hop leaves the first quarter-block under-weighted, and that is the direct sound: pass it through untouched.
-    for (int i = 0; i < N / 4; ++i) {
-        const double w = 0.5 * (1 - std::cos(2 * kPi * i / (N / 2)));
-        y[i] += x[i] * (1 - w);
-    }
-    y.resize(x.size());
-    return y;
-}
+// The reflections as impulse responses, one pair of ears per take of the shot.
+using Impulses = std::array<std::array<Signal, 2>, kTakes>;  // [take][ear]
 
-// The reflections as impulse responses, ready to be convolved with any number of shots.
-using Impulses = std::array<std::array<std::array<Signal, 2>, 2>, kTakes>;  // [take][dull][ear]
+// Air absorption grows with distance, so filter the response in overlapping blocks by arrival time. Both ears go
+// through one transform, as its real and imaginary part.
+void absorb(Impulses& all) {
+    constexpr int N = 1024;
+    Fft fft(N);
+    std::array<float, N / 2> window;
+    for (int i = 0; i < N / 2; ++i) window[i] = float(0.5 * (1 - std::cos(2 * kPi * i / (N / 2))));
+    std::array<double, N / 2 + 1> gain, further;  // gain at this distance, and its change from one block to the next
+    for (int k = 0; k <= N / 2; ++k) {
+        const double khz = k * kRate / N / 1000, db_per_m = 0.004 * khz + 0.00115 * khz * khz, hop = N / 4 / kRate * kSound;
+        gain[k] = further[k] = std::pow(10, -db_per_m * hop / 20);
+    }
+    const size_t length = all[0][0].size();
+    Impulses y;
+    for (auto& take : y) for (auto& ear : take) ear.assign(length + N, 0.0);
+    std::vector<float> re(N), im(N), g(N);
+    for (size_t at = 0; at < length; at += N / 4) {
+        int top = N / 2;
+        while (top > 0 && gain[top] < 1e-9) --top;  // nothing audible is left above this
+        for (int k = 0; k < N; ++k) { const int f = std::min(k, N - k); g[k] = f <= top ? float(gain[f] / N) : 0.f; }
+        for (int k = 0; k <= top; ++k) gain[k] *= further[k];
+        for (int take = 0; take < kTakes; ++take) {
+            const int count = int(std::min<size_t>(N / 2, length - at));
+            std::fill(re.begin(), re.end(), 0.f); std::fill(im.begin(), im.end(), 0.f);
+            for (int i = 0; i < count; ++i) { re[i] = float(all[take][0][at + i]) * window[i]; im[i] = float(all[take][1][at + i]) * window[i]; }
+            fft(re, im);
+            for (int k = 0; k < N; ++k) { re[k] *= g[k]; im[k] *= g[k]; }
+            fft(im, re);
+            // Zero-phase gains ring slightly before the block; wrap-around is negligible at these slopes.
+            double *left = y[take][0].data(), *right = y[take][1].data();
+            for (int i = 0; i < N * 3 / 4; ++i) { left[at + i] += re[i]; right[at + i] += im[i]; }
+            if (at >= size_t(N / 4)) for (int i = N * 3 / 4; i < N; ++i) { left[at + i - N] += re[i]; right[at + i - N] += im[i]; }
+        }
+    }
+    for (int take = 0; take < kTakes; ++take) for (int ear = 0; ear < 2; ++ear) {
+        // The hop leaves the first quarter-block under-weighted, and that is the direct sound: pass it through untouched.
+        for (int i = 0; i < N / 4; ++i) y[take][ear][i] += all[take][ear][i] * (1 - window[i]);
+        y[take][ear].resize(length);
+    }
+    all = std::move(y);
+}
 
 Impulses impulses(const Response& r) {
     Impulses out;
-    for (int k = 0; k < kTakes; ++k)
-        for (int d = 0; d < 2; ++d)
-            for (int ear = 0; ear < 2; ++ear) {
-                Signal ir = r.trains[k][Wall][d][ear];
-                const Signal trunk = one_pole_high(r.trains[k][Trunk][d][ear], 450), branch = one_pole_high(r.trains[k][Branch][d][ear], 1800);
-                for (size_t i = 0; i < ir.size(); ++i) ir[i] += trunk[i] + branch[i];
-                out[k][d][ear] = absorb(ir);
+    const double trunk = std::exp(-2 * kPi * 450 / kRate), branch = std::exp(-2 * kPi * 1800 / kRate);
+    for (int take = 0; take < kTakes; ++take) {
+        const auto& t = r.trains[take];
+        const size_t n = t[Wall].size();
+        for (auto& ear : out[take]) ear.resize(n);
+        // Small things only scatter high frequencies, and what left the gun backwards is dull.
+        std::array<double, 4> low_trunk{}, low_branch{};
+        std::array<Biquad, 2> soften{Biquad::make(false, 1800, kRate), Biquad::make(false, 1800, kRate)};
+        for (size_t i = 0; i < n; ++i) {
+            std::array<double, 4> sum;
+            for (int c = 0; c < 4; ++c) {
+                low_trunk[c] = trunk * low_trunk[c] + (1 - trunk) * t[Trunk][i][c] + 1e-25;
+                low_branch[c] = branch * low_branch[c] + (1 - branch) * t[Branch][i][c] + 1e-25;
+                sum[c] = t[Wall][i][c] + t[Trunk][i][c] - low_trunk[c] + t[Branch][i][c] - low_branch[c];
             }
+            for (int ear = 0; ear < 2; ++ear) out[take][ear][i] = sum[ear] + soften[ear](sum[2 + ear]);
+        }
+    }
+    absorb(out);
     return out;
 }
 
 // Game style: make the echoes louder, quieter or shorter, starting shortly after the direct sound.
 void shape_tail(Impulses& ir, double direct_seconds, double db, double seconds) {
-    for (auto& take : ir) for (auto& dull : take) for (auto& ear : dull)
+    for (auto& take : ir) for (auto& ear : take)
         for (size_t i = 0; i < ear.size(); ++i) {
             const double t = i / kRate - direct_seconds - 0.012;
             if (t <= 0) continue;
@@ -672,36 +776,76 @@ void add_character(Takes& takes, const Takes& jets, const Character& c, Rng& rng
         // The thump starts high and drops. Its pitch wanders and half of it is low noise: a clean tone sounds like a drum machine.
         if (x.size() < 9 * c.thump_seconds * kRate) x.resize(size_t(9 * c.thump_seconds * kRate), 0.0);
         double phase = 0, wander = 0, loud = 1e-12;
-        Signal rumble(x.size());
-        for (auto& v : rumble) v = gaussian(rng);
+        Signal rumble = gaussians(rng, x.size());
         rumble = filtered(filtered(std::move(rumble), false, 1.8 * c.thump_hz), true, 0.5 * c.thump_hz);
         for (double v : rumble) loud += v * v;
         loud = std::sqrt(loud / rumble.size());
-        for (size_t i = 0; i < x.size(); ++i) {
-            const double s = i / kRate;
-            wander += 0.02 * gaussian(rng) - wander * 0.002;
-            phase += 2 * kPi * c.thump_hz * (1 + 1.6 * std::exp(-s / 0.012)) * (1 + 0.5 * wander) / kRate;
-            x[i] += c.thump_level * peak * std::min(1.0, s / 0.0015) * std::exp(-s / c.thump_seconds) * (0.5 * std::sin(phase) + 0.5 * rumble[i] / loud);
+        const Signal drift = gaussians(rng, x.size());
+        Signal turns(x.size()), body(x.size());
+        double drop = 1, fall = 1;
+        const double drop_step = std::exp(-1 / (0.012 * kRate)), fall_step = std::exp(-1 / (c.thump_seconds * kRate));
+        for (size_t i = 0; i < x.size(); ++i, drop *= drop_step, fall *= fall_step) {
+            wander += 0.02 * drift[i] - wander * 0.002;
+            phase += c.thump_hz * (1 + 1.6 * drop) * (1 + 0.5 * wander) / kRate;
+            turns[i] = phase;
+            body[i] = c.thump_level * peak * std::min(1.0, i / (0.0015 * kRate)) * fall;
         }
+#pragma omp simd
+        for (size_t i = 0; i < turns.size(); ++i) turns[i] = fast_sin_turns(turns[i]);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += body[i] * (0.5 * turns[i] + 0.5 * rumble[i] / loud);
         takes[k] = std::move(x);
     }
 }
 
-std::array<Signal, 2> place(const Takes& takes, const Impulses& ir) {
-    std::array<Signal, 2> out;
-    for (int k = 0; k < kTakes; ++k) {
-        const Signal dull = filtered(takes[k], false, 1800);
-        for (int ear = 0; ear < 2; ++ear)
-            for (int d = 0; d < 2; ++d) {
-                const Signal y = convolve(d ? dull : takes[k], ir[k][d][ear]);
-                if (out[ear].size() < y.size()) out[ear].resize(y.size(), 0.0);
-                for (size_t i = 0; i < y.size(); ++i) out[ear][i] += y[i];
-            }
+// A place's echoes, transformed once and then used for every shot fired there.
+class Room {
+public:
+    explicit Room(Impulses ir) : ir_(std::move(ir)) {}
+    std::array<Signal, 2> place(const Takes& takes) {
+        size_t shot = 0, echo = ir_[0][0].size(), n = 1024;
+        for (auto& t : takes) shot = std::max(shot, t.size());
+        while (n < shot + echo) n <<= 1;
+        if (!fft_ || fft_->size() != n) prepare(n);
+        const size_t mask = n - 1;
+        std::vector<float> sr(n), si(n), re(n), im(n);
+        for (int k = 0; k < kTakes; k += 2) {
+            // Two takes share a transform, and so do the two ears, so three transforms do the work of sixteen.
+            std::fill(re.begin(), re.end(), 0.f); std::fill(im.begin(), im.end(), 0.f);
+            for (size_t i = 0; i < takes[k].size(); ++i) re[i] = float(takes[k][i]);
+            for (size_t i = 0; i < takes[k + 1].size(); ++i) im[i] = float(takes[k + 1][i]);
+            (*fft_)(re, im);
+            const float *__restrict xr = re.data(), *__restrict xi = im.data();
+            const float *__restrict ar = spectra_[k][0].data(), *__restrict ai = spectra_[k][1].data(), *__restrict br = spectra_[k + 1][0].data(), *__restrict bi = spectra_[k + 1][1].data();
+            float *__restrict yr = sr.data(), *__restrict yi = si.data();
+            auto bin = [&](size_t i, size_t j) __attribute__((always_inline)) {
+                const float pr = 0.5f * (xr[i] + xr[j]), pi = 0.5f * (xi[i] - xi[j]), qr = 0.5f * (xi[i] + xi[j]), qi = 0.5f * (xr[j] - xr[i]);
+                yr[i] += pr * ar[i] - pi * ai[i] + qr * br[i] - qi * bi[i];
+                yi[i] += pr * ai[i] + pi * ar[i] + qr * bi[i] + qi * br[i];
+            };
+            bin(0, 0);
+#pragma omp simd
+            for (size_t i = 1; i <= mask; ++i) bin(i, n - i);
+        }
+        (*fft_)(si, sr);
+        std::array<Signal, 2> out{Signal(shot + echo), Signal(shot + echo)};
+        for (size_t i = 0; i < shot + echo; ++i) { out[0][i] = sr[i]; out[1][i] = si[i]; }
+        return out;
     }
-    return out;
-}
 
-// ---------------------------------------------------------------- stage 5: crack
+private:
+    void prepare(size_t n) {
+        fft_.emplace(n);
+        for (int k = 0; k < kTakes; ++k) {
+            auto& [re, im] = spectra_[k];
+            re.assign(n, 0.f); im.assign(n, 0.f);
+            for (size_t i = 0; i < ir_[k][0].size(); ++i) { re[i] = float(ir_[k][0][i] / n); im[i] = float(ir_[k][1][i] / n); }
+            (*fft_)(re, im);
+        }
+    }
+    Impulses ir_;
+    std::optional<Fft> fft_;
+    std::array<std::array<std::vector<float>, 2>, kTakes> spectra_;
+};
 
 struct Crack { bool audible = false; Vec from{}; double delay = 0; Signal pulse; };
 
@@ -765,37 +909,39 @@ void record(std::array<Signal, 2>& x, const Recorder& r, double extra_db, double
         }
     }
     const double drive = std::pow(10, overload_db / 20) / peak;
-    std::array<Biquad, 2> soften{Biquad::make(false, r.low_pass, kRate), Biquad::make(false, r.low_pass, kRate)};
-    std::vector<std::array<Biquad, 2>> soften_part(parts ? parts->size() : 0, soften);
-    double level = 0;
-    const double attack = std::exp(-1 / (0.0015 * kRate)), release = std::exp(-1 / (r.release * kRate)), threshold = r.threshold;
-    double loudest = 0;
-    for (size_t i = 0; i < x[0].size(); ++i) {
-        double in = 0;
-        for (int ear = 0; ear < 2; ++ear) {
-            x[ear][i] = soften[ear](std::tanh(x[ear][i] * drive + 0.12) - std::tanh(0.12));
-            for (size_t p = 0; p < soften_part.size(); ++p) {
-                double& v = (*parts)[p][ear][i];
-                v = soften_part[p][ear](std::tanh(v * drive + 0.12) - std::tanh(0.12));
-            }
-            in = std::max(in, std::fabs(x[ear][i]));
-        }
+    // Overload, then the top end is lost.
+    auto overload = [&](Signal& c) {
+        const double rest = std::tanh(0.12);
+#pragma omp simd
+        for (size_t i = 0; i < c.size(); ++i) c[i] = fast_tanh(c[i] * drive + 0.12) - rest;
+        c = filtered(std::move(c), false, r.low_pass);
+    };
+    for (auto& c : x) overload(c);
+    if (parts) for (auto& part : *parts) for (auto& c : part) overload(c);
+    double level = 0, loudest = 0;
+    const double attack = std::exp(-1 / (0.0015 * kRate)), release = std::exp(-1 / (r.release * kRate)), threshold = r.threshold, slope = 1 / r.ratio - 1;
+    Signal gain(x[0].size());
+    for (size_t i = 0; i < gain.size(); ++i) {
+        const double in = std::max(std::fabs(x[0][i]), std::fabs(x[1][i]));
         level = in > level ? attack * level + (1 - attack) * in : release * level + (1 - release) * in;
-        const double gain = level > threshold ? std::pow(level / threshold, 1 / r.ratio - 1) : 1;
-        for (auto& c : x) { c[i] *= gain; loudest = std::max(loudest, std::fabs(c[i])); }
-        if (parts) for (auto& part : *parts) for (auto& c : part) c[i] *= gain;
+        gain[i] = level;
     }
+#pragma omp simd
+    for (size_t i = 0; i < gain.size(); ++i) { const double over = gain[i] / threshold; gain[i] = fast_exp(slope * fast_log(over > 1 ? over : 1.0)); }
+    for (auto& c : x) for (size_t i = 0; i < gain.size(); ++i) { c[i] *= gain[i]; loudest = std::max(loudest, std::fabs(c[i])); }
+    if (parts) for (auto& part : *parts) for (auto& c : part) for (size_t i = 0; i < gain.size(); ++i) c[i] *= gain[i];
     // The first shock is too fast for the compressor, so a final soft clip brings it down to the level of the body.
     // Without this one spike sets the peak level and the rest of the shot sounds small.
     const double finish = std::pow(10, r.finish_db / 20) / loudest;
     loudest = std::tanh(finish * loudest);
-    const size_t n = x[0].size(), fade = size_t(0.4 * kRate);
-    for (int ear = 0; ear < 2; ++ear)
-        for (size_t i = 0; i < n; ++i) {
-            const double level = 0.89 / loudest * (n - i < fade ? 0.5 - 0.5 * std::cos(kPi * double(n - i) / fade) : 1);
-            x[ear][i] = std::tanh(finish * x[ear][i]) * level;
-            if (parts) for (auto& part : *parts) part[ear][i] = std::tanh(finish * part[ear][i]) * level;
-        }
+    const size_t n = x[0].size(), fade = std::min(n, size_t(0.4 * kRate));
+    auto clip = [&](Signal& c) {
+#pragma omp simd
+        for (size_t i = 0; i < n; ++i) c[i] = fast_tanh(finish * c[i]) * (0.89 / loudest);
+        for (size_t i = n - fade; i < n; ++i) c[i] *= 0.5 - 0.5 * std::cos(kPi * double(n - i) / fade);
+    };
+    for (auto& c : x) clip(c);
+    if (parts) for (auto& part : *parts) for (auto& c : part) clip(c);
 }
 
 // ---------------------------------------------------------------- output
@@ -930,18 +1076,22 @@ void export_parts(const Gun& g, const std::vector<Shot>& shots, int variants, co
     const Vec muzzle{0, 0, 1.5}, ear = kPositions[0].ear;
     const double direct = length(ear - muzzle) / kSound;
     // Finish the whole sound in one place, split into the direct shot and everything that comes back.
-    auto split = [&](const Shot& s, const std::string& env) {
+    struct Place { Room first, echoes; };
+    auto visit = [&](const std::string& env) {
         Rng rng(1234);
         Impulses echoes = impulses(environment(env, muzzle, ear, true, g.brake, rng));
         if (character) shape_tail(echoes, direct, character->tail_db, character->tail_seconds);
         Impulses first = echoes;
-        for (int k = 0; k < kTakes; ++k) for (int d = 0; d < 2; ++d) for (int side = 0; side < 2; ++side)
-            for (size_t i = 0; i < first[k][d][side].size(); ++i) {
+        for (int k = 0; k < kTakes; ++k) for (int side = 0; side < 2; ++side)
+            for (size_t i = 0; i < first[k][side].size(); ++i) {
                 const double keep = std::clamp((direct + 0.002 - i / kRate) / 0.0005, 0.0, 1.0);
-                first[k][d][side][i] *= keep;
-                echoes[k][d][side][i] *= 1 - keep;
+                first[k][side][i] *= keep;
+                echoes[k][side][i] *= 1 - keep;
             }
-        Parts parts{place(s.takes, first), place(s.takes, echoes)};
+        return Place{Room(std::move(first)), Room(std::move(echoes))};
+    };
+    auto split = [&](const Shot& s, Place& at) {
+        Parts parts{at.first.place(s.takes), at.echoes.place(s.takes)};
         size_t length = 0;
         for (auto& part : parts) for (auto& c : part) length = std::max(length, c.size());
         for (auto& part : parts) for (auto& c : part) c.resize(length, 0.0);
@@ -952,9 +1102,10 @@ void export_parts(const Gun& g, const std::vector<Shot>& shots, int variants, co
         if (character) finish_game(whole, *character, {{&s, 0}}, &parts); else record(whole, kRecorders[1], extra_db, 0, &parts);
         return parts;
     };
+    Place field = visit("field");
     double reference = 0;
     for (int i = 0; i < variants; ++i) {
-        auto shot = split(shots[i], "field")[0];
+        auto shot = split(shots[i], field)[0];
         if (!i) reference = heard_level(shot, 0.005, 0.025);
         trim_end(shot);
         for (double& v : shot[0]) v *= kPartLevel;
@@ -962,7 +1113,9 @@ void export_parts(const Gun& g, const std::vector<Shot>& shots, int variants, co
     }
     for (const auto& env : envs) {
         if (env == "dry") continue;
-        Parts parts = split(shots[0], env);
+        std::optional<Place> other;
+        if (env != "field") other = visit(env);
+        Parts parts = split(shots[0], other ? *other : field);
         const double gain = reference / heard_level(parts[0], 0.005, 0.025);  // the same shot file serves every place
         for (auto& c : parts[1]) for (double& v : c) v *= gain * kPartLevel;
         trim_end(parts[1]);
@@ -986,7 +1139,9 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
     const double burn = solve_burn(g, A);
     const bool automatic = g.rounds_per_minute > 0;
     std::vector<Shot> shots;
-    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) shots.push_back(fire(g, A, burn, seed + i));
+    std::vector<std::future<Shot>> firing;
+    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) firing.push_back(std::async(std::launch::async, fire, std::cref(g), A, burn, seed + i));
+    for (auto& f : firing) shots.push_back(f.get());
     const Character* character = nullptr;
     if (game) {
         for (auto& n : kCharacters) if (n.gun == g.name) character = &n.c;
@@ -1034,8 +1189,9 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
             if (game) shape_tail(scene, length(pos.ear - muzzle) / kSound, character->tail_db, character->tail_seconds);
             const Crack first = crack(g, ex.velocity, muzzle, pos.ear);
             const bool cracks = far && first.audible;
-            Impulses crack_scene;
-            if (cracks) crack_scene = impulses(environment(env, first.from, pos.ear, false, 0, crack_rng));
+            Room room(std::move(scene));
+            std::optional<Room> crack_room;
+            if (cracks) crack_room = Room(impulses(environment(env, first.from, pos.ear, false, 0, crack_rng)));
             for (const auto& [name, rounds] : strings) {
                 Takes takes;
                 Signal action, pulses;
@@ -1044,14 +1200,14 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
                     add_at(action, r.shot->action, r.start);
                     if (const Crack c = crack(g, r.shot->exit.velocity, muzzle, pos.ear); cracks && c.audible) add_at(pulses, c.pulse, r.start + size_t(c.delay * kRate));
                 }
-                auto mix = place(takes, scene);
+                auto mix = room.place(takes);
                 // Action sounds come from just behind the muzzle and are only worth placing for close positions.
                 if (!far && !game) {
                     const double r = std::max(0.7, length(pos.ear - Vec{-0.5, 0, 1.5}));
                     for (int ear = 0; ear < 2; ++ear) add_at(mix[ear], action, size_t(r / kSound * kRate) + ear * 5, 1 / r * (ear ? 0.8 : 1.0));
                 }
                 if (cracks) {
-                    const auto extra = place(Takes{pulses, pulses, pulses, pulses}, crack_scene);
+                    const auto extra = crack_room->place(Takes{pulses, pulses, pulses, pulses});
                     for (int ear = 0; ear < 2; ++ear) add_at(mix[ear], extra[ear], 0);
                 }
                 const size_t longest = std::max(mix[0].size(), mix[1].size());
