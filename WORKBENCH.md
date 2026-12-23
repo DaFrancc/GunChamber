@@ -9,7 +9,7 @@ realistic sound:
 
     rifle_308 punch=7 weight=3 length=0.10 echo=2
 
-To turn recipes into WAV files at 0, 5, 25, 100, 300 and 800 m, put them in a file, one per line, and run:
+To turn recipes into WAV files at distances from 0 to 1,200 m, as far as each gun carries, put them in a file, one per line, and run:
 
     ./gunsound OUT_DIR recipe FILE [field|forest|valley|urban|indoor]
 
@@ -19,5 +19,12 @@ them from there. After changing the simulator, rebuild `web/gunchamber.js` with 
 
 `Workbench` keeps the gas simulation and the echoes until something that affects them changes, so most sliders take about
 50 ms. Powder and barrel length run the gas again, which takes up to about a second.
+
+## Distance
+
+`faded` in `gunsound_prototype.cpp` decides how much quieter a shot is, in three stages: it drops fast in the first 50 m
+(`drop`), slowly after that while the sound changes character, and fades to nothing over the last 45% of its range. `carry`
+is that range in metres and `kCarry` has each gun's own. `world` stretches all of it, so a new map size is one number.
+Beyond its range a gun is silent, so a game can skip the sound altogether.
 
 Not in it yet: the crack of a passing bullet, full auto, and the other guns' starting points.

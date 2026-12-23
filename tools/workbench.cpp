@@ -30,7 +30,12 @@ EMSCRIPTEN_KEEPALIVE const char* gc_setup() {
         snprintf(line, sizeof line, "%s[\"%s\",\"%s\"]", &start == &kStarts[0] ? "" : ",", start.name, start.recipe);
         s += line;
     }
-    return (s += "]}").c_str();
+    s += "],\"carry\":{";
+    for (auto& [gun, metres] : kCarry) {
+        snprintf(line, sizeof line, "%s\"%s\":%g", gun == kCarry.begin()->first ? "" : ",", gun.c_str(), metres);
+        s += line;
+    }
+    return (s += "}}").c_str();
 }
 
 static std::vector<float> sound;
@@ -47,6 +52,12 @@ EMSCRIPTEN_KEEPALIVE int gc_render(const char* recipe, const char* place, double
     for (auto& ear : mix) sound.insert(sound.end(), ear.begin(), ear.end());
     facts[0] = bench.facts.velocity; facts[1] = bench.facts.muzzle_pressure; facts[2] = bench.facts.blast;
     return int(mix[0].size());
+}
+// How many dB quieter this recipe is at a distance. Infinite once it is out of earshot, -1 if the recipe is not understood.
+EMSCRIPTEN_KEEPALIVE double gc_faded(const char* recipe, double metres) {
+    std::string gun;
+    Direction d;
+    return read_recipe(recipe, gun, d) ? faded(metres, carry_of(gun, d), d.drop) : -1;
 }
 EMSCRIPTEN_KEEPALIVE const float* gc_sound() { return sound.data(); }
 EMSCRIPTEN_KEEPALIVE double gc_fact(int which) { return which >= 0 && which < 3 ? facts[which] : 0; }

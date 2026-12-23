@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Gunshot workbench</title>
-<meta name="claude:search" content="A sound design workbench for synthesized gunshots. A gun simulator runs in the browser: pick one of four guns, drag sliders for punch, weight, blast length, echo and distance, and hear the new shot at once. Compare two versions, play all four guns in a row, and copy the settings as text. Shows an orange band with a black waveform above groups of sliders. Similar to a drum synthesizer or a sound effects editor.">
+<meta name="claude:search" content="A sound design workbench for synthesized gunshots. A gun simulator runs in the browser: pick one of four guns, drag sliders for punch, weight, blast length, echo and distance, and hear the new shot at once. A chart shows how far each gun carries. Compare two versions, play all four guns in a row, and copy the settings as text. Shows an orange band with a black waveform above groups of sliders. Similar to a drum synthesizer or a sound effects editor.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#15130f);--ink:light-dark(#15130f,#fff);--hot:#ff5a0a;--soft:light-dark(#ece9e4,#2b2822);--dim:light-dark(#5f5a52,#b5afa5)}
@@ -32,6 +32,7 @@ canvas{display:block;width:100%;height:104px}
 .k input{grid-column:1/-1;width:100%;height:36px;margin:0;accent-color:var(--hot)}
 .k .why{grid-column:1/-1;line-height:1.35}
 #far input{flex:1 1 220px;height:44px;accent-color:var(--hot)}#far b{min-width:5.5em}
+#chart{display:block;width:100%;height:246px;margin:6px 0 12px;font:600 13px Archivo,Arial,sans-serif;fill:var(--ink)}#chart path{fill:none;stroke:var(--dim);stroke-width:2}#chart .me{stroke:var(--hot);stroke-width:4}#chart line{stroke:var(--dim);opacity:.35}#chart .at{stroke:var(--ink);stroke-width:2;opacity:1}#chart .q{fill:var(--dim)}
 textarea{width:100%;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;padding:10px;border:0;border-radius:4px;background:var(--bg);color:var(--ink);resize:vertical}
 .check{display:flex;gap:8px;align-items:center;min-height:44px;font-weight:600}.check input{width:20px;height:20px;accent-color:var(--hot)}
 @media(max-width:520px){#row{grid-template-columns:minmax(0,1fr) 92px}canvas,#top #fire{height:76px}#guns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}#guns button{padding:8px 2px}}
@@ -46,6 +47,7 @@ textarea{width:100%;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;padding
 <h2>Where you are standing</h2>
 <div class="o" id="places"></div>
 <div class="o" id="far"><label for="dist"><b id="metres"></b></label><input id="dist" type="range"></div>
+<svg id="chart" role="img" aria-label="How loud each gun is at each distance"></svg>
 <div class="o"><button id="walk">Hear it from near to far</button><button id="four">Hear all four guns from here</button><label class="check"><input type="checkbox" id="auto">Fire when I let go of a slider</label></div>
 </div></div>
 <div class="band"><div class="in">
@@ -65,7 +67,7 @@ textarea{width:100%;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;padding
 const $=id=>document.getElementById(id);
 const GUNS={rifle_308:'.308 rifle',sniper_50:'.50 cal',shotgun_12_bird:'Birdshot',pistol_9mm:'9 mm'};
 const PLACES={field:'Field',forest:'Forest',valley:'Valley',urban:'Street'},STREET=130;
-const STEPS=[0,2,5,10,25,50,100,150,200,300,500,800],WALK=[0,5,25,100,300,800];
+const STEPS=[0,2,5,10,25,50,100,150,200,250,300,400,500,650,800,1000,1200,1500,2000,3000];
 const db=v=>(v>0?'+':'')+v+' dB',times=v=>v.toFixed(2)+' ×',percent=v=>Math.round(v*100)+'%';
 // name: label, what turning it up does, step, how to write the value
 const GROUPS=[
@@ -87,25 +89,30 @@ powder:['Powder','More is faster and louder',.05,times]}],
 echo:['Echo level','',.5,db],
 ring:['Echo length','How soon the echo is gone',.1,v=>v>=4?'full':v.toFixed(1)+' s']}],
 ['Distance',{
-fall:['Fade with distance','100% gets quieter as it really does, 0% never does',.05,percent],
+carry:['How far it carries','Silent beyond this. It fades out over the last stretch',25,v=>S.world===1?v+' m':v+' m × '+S.world+' = '+Math.round(v*S.world)+' m'],
+drop:['Drop up close','How much quieter it gets in the first 50 m',1,v=>v+' dB'],
+world:['World size, all guns','Stretches every distance for a bigger or smaller map',.05,times],
 air:['Air dulls the sound','How much treble is lost on the way. 1 × is what really happens',.1,v=>v.toFixed(1)+' ×']}]];
 const LABEL=Object.assign({},...GROUPS.map(g=>g[1])),FAR=Object.keys(GROUPS.at(-1)[1]);
-let KNOBS,STARTS,S,worker,ask=0,waiting=new Map,cache=new Map,undo=[],ctx,playing=[],shown,busy=null,next=null,turn=0;
+let KNOBS,STARTS,CARRY,S,worker,ask=0,waiting=new Map,cache=new Map,undo=[],ctx,playing=[],shown,busy=null,next=null,turn=0;
 
 // ---- state
-const clean=o=>Object.fromEntries(Object.entries(KNOBS).map(([n,[lo,hi,mid]])=>[n,Number.isFinite(o?.[n])?Math.min(hi,Math.max(lo,o[n])):mid]));
-const fresh=()=>({gun:'rifle_308',place:'field',dist:5,auto:true,at:{},set:{}});
-const read=line=>{const [gun,...w]=line.trim().split(/[\s,]+/);if(!GUNS[gun])return null;const o={};for(const x of w){const m=/^(\w+)=(-?[\d.]+)$/.exec(x);if(!m||!KNOBS[m[1]]||!Number.isFinite(+m[2]))return null;o[m[1]]=+m[2]}return{gun,o:clean(o)}};
+const mid=(n,g=S.gun)=>n==='carry'?CARRY[g]:KNOBS[n][2];
+const clean=(o,g)=>Object.fromEntries(Object.entries(KNOBS).map(([n,[lo,hi]])=>[n,Number.isFinite(o?.[n])?Math.min(hi,Math.max(lo,o[n])):mid(n,g)]));
+const reach=(g=S.gun)=>cur(g).carry*S.world;
+const world=w=>{S.world=w;for(const g in GUNS)for(const s of'AB')S.set[g][s].world=w};
+const fresh=()=>({gun:'rifle_308',place:'field',dist:5,auto:true,world:1,at:{},set:{}});
+const read=line=>{const [gun,...w]=line.trim().split(/[\s,]+/);if(!GUNS[gun])return null;const o={};for(const x of w){const m=/^(\w+)=(-?[\d.]+)$/.exec(x);if(!m||!Number.isFinite(+m[2]))return null;if(m[1]==='fall')continue;if(!KNOBS[m[1]])return null;o[m[1]]=+m[2]}return{gun,o:clean(o,gun)}};
 const starts=gun=>STARTS.filter(s=>s[1].split(' ')[0]===gun);
 function restore(saved){S=Object.assign(fresh(),saved&&typeof saved==='object'?saved:{});if(!GUNS[S.gun])S.gun='rifle_308';if(!PLACES[S.place])S.place='field';if(!STEPS.includes(S.dist))S.dist=5;
- const old=S.set||{},at=S.at||{};S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o),B:clean(old[g]?.B??read(st[1][1]).o)};S.at[g]=at[g]==='B'?'B':'A'}}
+ const old=S.set||{},at=S.at||{};S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
 const save=()=>{try{localStorage.setItem('gunchamber-workbench',JSON.stringify(S))}catch{}};
 const cur=(g=S.gun)=>S.set[g][S.at[g]];
-const recipe=(g=S.gun)=>[g,...Object.entries(cur(g)).filter(([n,v])=>v!==KNOBS[n][2]).map(([n,v])=>n+'='+ +v.toFixed(3))].join(' ');
+const recipe=(g=S.gun)=>[g,...Object.entries(cur(g)).filter(([n,v])=>v!==mid(n,g)).map(([n,v])=>n+'='+ +v.toFixed(3))].join(' ');
 
 // ---- simulator, in a worker so the page never stalls
 const JOB=`let m,render;const ready=GunChamber().then(x=>{m=x;render=m.cwrap('gc_render','number',['string','string','number']);postMessage({setup:m.UTF8ToString(m._gc_setup())})},e=>postMessage({failed:String(e)}));
-onmessage=async e=>{await ready;const{id,recipe,place,metres}=e.data;try{const n=render(recipe,place,metres),p=m._gc_sound()/4,x=m.HEAPF32.slice(p,p+2*n);postMessage({id,n,x,facts:[m._gc_fact(0),m._gc_fact(1)]},[x.buffer])}catch(err){postMessage({id,n:0,failed:String(err)})}}`;
+onmessage=async e=>{await ready;if(e.data.curves){const f=m.cwrap('gc_faded','number',['string','number']);postMessage({curves:e.data.curves.map(r=>e.data.at.map(d=>f(r,d)))});return}const{id,recipe,place,metres}=e.data;try{const n=render(recipe,place,metres),p=m._gc_sound()/4,x=m.HEAPF32.slice(p,p+2*n);postMessage({id,n,x,facts:[m._gc_fact(0),m._gc_fact(1)]},[x.buffer])}catch(err){postMessage({id,n:0,failed:String(err)})}}`;
 function sound(gun=S.gun,metres=S.dist){
  if(S.place==='urban')metres=Math.min(metres,STREET);
  const r=recipe(gun),key=r+'|'+S.place+'|'+metres;
@@ -122,11 +129,13 @@ function play(m,at=0,vary=0){const b=ctx.createBuffer(2,m.n,48000);for(const c o
  const t=ctx.currentTime+at;g.gain.setValueAtTime(v*.98,t);s.connect(g).connect(window.__out??=ctx.createGain());window.__out.connect(ctx.destination);s.start(t);const me={s,g};playing.push(me);s.onended=()=>{playing=playing.filter(q=>q!==me)};return m}
 async function one(vary){wake();const mine=++turn;try{const m=await sound();if(mine!==turn)return;stop();play(m,0,vary);show(m)}catch(e){fail(e)}}
 // The distance controls compare near with far, so that is what they play.
-const hear=n=>{if(!FAR.includes(n))return refresh(true);row([[S.gun,5],[S.gun,Math.max(100,S.dist)]],(g,d)=>GUNS[g]+', '+far(S.place==='urban'?Math.min(d,STREET):d).toLowerCase(),1.3)};
+const said=(g,d)=>{if(S.place==='urban')d=Math.min(d,STREET);return GUNS[g]+', '+far(d).toLowerCase()+(d>=reach(g)?', out of earshot':'')};
+const hear=n=>{if(!FAR.includes(n))return refresh(true);const distant=S.dist>50?S.dist:Math.round(CARRY[S.gun]*S.world*.5);
+ row((n==='drop'?[5,50]:n==='air'?[5,distant]:[50,distant]).map(d=>[S.gun,d]),said,1.3)};
 async function row(list,say,most=1.9){wake();const mine=++turn;stop();for(const[g,d]of list){try{const m=await sound(g,d);if(mine!==turn)return;const longest=Math.min(most,m.n/48000);play(m);draw(m);$('now').textContent=say(g,d);await new Promise(r=>setTimeout(r,longest*1000));if(mine!==turn)return;stop()}catch(e){return fail(e)}}refresh(false)}
 const fail=e=>{$('now').textContent='That did not work: '+e.message};
 const far=d=>d?d+' m away':'At the gun';
-function show(m){draw(m);$('now').textContent=`${GUNS[S.gun]}, version ${S.at[S.gun]}. Bullet ${Math.round(m.facts[0])} m/s, ${Math.round(m.facts[1]/1e6)} MPa left at the muzzle.`}
+function show(m){draw(m);if((S.place==='urban'?Math.min(S.dist,STREET):S.dist)>=reach()){$('now').textContent=`Out of earshot. The ${GUNS[S.gun]} carries ${Math.round(reach())} m.`;return}$('now').textContent=`${GUNS[S.gun]}, version ${S.at[S.gun]}. Bullet ${Math.round(m.facts[0])} m/s, ${Math.round(m.facts[1]/1e6)} MPa left at the muzzle.`}
 // While a slider moves, only the newest position is computed.
 async function refresh(sing){if(busy){next={sing:sing||next?.sing};return}busy=true;try{if(sing)await one(0);else{const m=await sound();show(m)}}catch(e){fail(e)}busy=null;if(next){const n=next;next=null;refresh(n.sing)}}
 
@@ -134,44 +143,57 @@ function draw(m){shown=m;const c=$('wave'),w=c.clientWidth,h=c.clientHeight,k=de
  for(let i=0;i<w;i++){let p=0;for(let j=Math.floor(i*48000*1.5/w),e=(i+1)*48000*1.5/w;j<e&&j<span;j++)p=Math.max(p,Math.abs(m.x[j]));const y=Math.max(.5,Math.sqrt(p)*h/2);x.fillRect(i,h/2-y,1,2*y)}
  x.font='600 13px Archivo,Arial,sans-serif';x.textAlign='right';x.fillText('1.5 s',w-2,h-4)}
 
+// ---- the drop-off chart: distance across (each step doubles it), loudness up
+let curves,asked='',from=2.4,to=2000;
+function chart(){const key=Object.keys(GUNS).map(g=>cur(g).carry+' '+cur(g).drop+' '+S.world).join();
+ if(key!==asked){asked=key;to=Math.max(...Object.keys(GUNS).map(g=>reach(g)))*1.15;worker.postMessage({curves:Object.keys(GUNS).map(g=>recipe(g)),at:Array.from({length:161},(_,i)=>from*(to/from)**(i/160))})}
+ if(!curves)return;const c=$('chart'),w=c.clientWidth,h=246,b=h-78,X=d=>4+(w-8)*Math.log(Math.max(d,from)/from)/Math.log(to/from),Y=v=>12+(b-12)*Math.min(1,v/60),ds=Array.from({length:161},(_,i)=>from*(to/from)**(i/160));let o='';
+ for(const d of w<500?[5,50,500,5000]:[5,10,25,50,100,250,500,1000,2500,5000])if(d<to*.97)o+=`<line x1="${X(d)}" x2="${X(d)}" y1="8" y2="${b}"/><text class="q" x="${X(d)}" y="${h-6}" text-anchor="middle">${d} m</text>`;
+ const names=Object.keys(GUNS),mine=names.indexOf(S.gun);for(const i of[...names.keys()].filter(i=>i!==mine).concat(mine)){const cut=curves[i].findIndex(v=>v>=60||v===Infinity),end=cut<0?160:cut;
+  o+=`<path class="${i===mine?'me':''}" d="M${curves[i].slice(0,end).map((v,k)=>X(ds[k]).toFixed(1)+' '+Y(v).toFixed(1)).join('L')}L${X(reach(names[i])).toFixed(1)} ${b}"/>`}
+ // names under the points where each gun falls silent, on two rows so that neighbours do not touch
+ const xs=names.map((g,i)=>[X(reach(g)),i]).sort((a,b)=>a[0]-b[0]),free=[-99,-99,-99];for(const[x,i]of xs){const half=GUNS[names[i]].length*3.9,at=Math.min(w-2-half,x),row=at-half>free[0]?0:at-half>free[1]?1:at-half>free[2]?2:3;free[row]=at+half+6;
+  o+=`<text x="${at}" y="${b+15+Math.min(row,2)*16}" text-anchor="middle"${i===mine?' style="font-weight:800"':''}${row>2?' opacity="0"':''}>${GUNS[names[i]]}</text>`}
+ const d=S.place==='urban'?Math.min(S.dist,STREET):S.dist,x=X(Math.min(d,to));o+=`<line class="at" x1="${x}" x2="${x}" y1="8" y2="${b}"/><text x="${x>w-60?x-6:x+6}" y="20" text-anchor="${x>w-60?'end':'start'}">You</text>`;c.innerHTML=o}
+
 // ---- drawing the controls
 const press=(id,on)=>$(id).setAttribute('aria-pressed',on);
 function build(){
  $('guns').innerHTML=Object.entries(GUNS).map(([g,n])=>`<button id="gun-${g}">${n}</button>`).join('');
  $('places').innerHTML=Object.entries(PLACES).map(([g,n])=>`<button id="place-${g}">${n}</button>`).join('');
- $('groups').innerHTML=GROUPS.map(([t,ks])=>`<section><h2>${t}</h2>${t==='Distance'?'<p class="why">These are heard from far away, so letting go plays the gun close by and then from far off.</p>':''}${Object.entries(ks).map(([n,[l,why,step]])=>`<div class="k" id="k-${n}"><label for="s-${n}">${l}</label><button id="v-${n}" title="Back to normal"></button><input type="range" id="s-${n}" min="${KNOBS[n][0]}" max="${KNOBS[n][1]}" step="${step}">${why?`<span class="why">${why}</span>`:''}</div>`).join('')}</section>`).join('');
+ $('groups').innerHTML=GROUPS.map(([t,ks])=>`<section><h2>${t}</h2>${t==='Distance'?'<p class="why">These are heard from far away, so letting go plays the gun from nearer and then from further off.</p>':''}${Object.entries(ks).map(([n,[l,why,step]])=>`<div class="k" id="k-${n}"><label for="s-${n}">${l}</label><button id="v-${n}" title="Back to normal"></button><input type="range" id="s-${n}" min="${KNOBS[n][0]}" max="${KNOBS[n][1]}" step="${step}">${why?`<span class="why">${why}</span>`:''}</div>`).join('')}</section>`).join('');
  $('dist').min=0;$('dist').max=STEPS.length-1;$('dist').step=1;
  for(const g in GUNS)$('gun-'+g).onclick=()=>{S.gun=g;paint();one(0)};
  for(const p in PLACES)$('place-'+p).onclick=()=>{S.place=p;paint();one(0)};
  for(const n in LABEL){const e=$('s-'+n);let before=null;
-  e.oninput=()=>{before??=JSON.stringify(cur());cur()[n]=+e.value;paint();refresh(false)};
+  e.oninput=()=>{before??=JSON.stringify(cur());n==='world'?world(+e.value):cur()[n]=+e.value;paint();refresh(false)};
   e.onchange=()=>{if(before!==null)remember(before);before=null;paint();if(S.auto)hear(n)};
-  $('v-'+n).onclick=()=>{remember(JSON.stringify(cur()));cur()[n]=KNOBS[n][2];paint();if(S.auto)hear(n);else refresh(false)}}
+  $('v-'+n).onclick=()=>{remember(JSON.stringify(cur()));n==='world'?world(1):cur()[n]=mid(n);paint();if(S.auto)hear(n);else refresh(false)}}
  $('dist').oninput=()=>{S.dist=STEPS[+$('dist').value];paint();refresh(false)};$('dist').onchange=()=>{if(S.auto)refresh(true)};
  $('fire').onclick=()=>one(1);$('auto').onchange=()=>{S.auto=$('auto').checked;save()};
- $('walk').onclick=()=>row(WALK.filter(d=>S.place!=='urban'||d<=STREET).map(d=>[S.gun,d]),(g,d)=>GUNS[g]+', '+far(d).toLowerCase());
- $('four').onclick=()=>row(Object.keys(GUNS).map(g=>[g,S.dist]),(g,d)=>GUNS[g]+', '+far(d).toLowerCase());
+ $('walk').onclick=()=>{const r=reach();row([...new Set([0,5,25,50,...[.2,.4,.6,.8,.93].map(k=>Math.round(r*k/10)*10)])].filter(d=>S.place!=='urban'||d<=STREET).sort((a,b)=>a-b).map(d=>[S.gun,d]),said,1.6)};
+ $('four').onclick=()=>row(Object.keys(GUNS).map(g=>[g,S.dist]),said);
  for(const s of'AB')$('slot'+s).onclick=()=>{S.at[S.gun]=s;paint();one(0)};
  $('copyslot').onclick=()=>{const o=S.at[S.gun]==='A'?'B':'A';remember(JSON.stringify(S.set[S.gun][o]),o);S.set[S.gun][o]={...cur()};paint();$('now').textContent='Version '+o+' is now the same as this one.'};
- $('undo').onclick=()=>{const u=undo.pop();if(!u)return;S.gun=u.gun;S.at[u.gun]=u.slot;S.set[u.gun][u.slot]=JSON.parse(u.was);paint();one(0)};
+ $('undo').onclick=()=>{const u=undo.pop();if(!u)return;S.gun=u.gun;S.at[u.gun]=u.slot;S.set[u.gun][u.slot]=JSON.parse(u.was);world(cur().world);paint();one(0)};
  $('copy').onclick=()=>copy(recipe());$('copyall').onclick=()=>copy(Object.keys(GUNS).map(g=>recipe(g)).join('\n'));
  $('load').onclick=()=>{const all=$('text').value.split('\n').filter(l=>l.trim()).map(read);if(!all.length||all.includes(null)){$('said').textContent='I could not read that. A line looks like: rifle_308 punch=6 weight=4';return}
-  for(const{gun,o}of all){S.gun=gun;remember(JSON.stringify(cur()));S.set[gun][S.at[gun]]=o}$('text').blur();paint();$('said').textContent='Loaded.';one(0)};
+  for(const{gun,o}of all){S.gun=gun;remember(JSON.stringify(cur()));S.set[gun][S.at[gun]]=o}world(cur().world);$('text').blur();paint();$('said').textContent='Loaded.';one(0)};
  addEventListener('keydown',e=>{if(e.code==='Space'&&!/TEXTAREA|BUTTON/.test(e.target.tagName)&&e.target.type!=='checkbox'){e.preventDefault();if(!e.repeat)one(1)}});
  addEventListener('pointerdown',wake,true);
- new ResizeObserver(()=>shown&&draw(shown)).observe($('wave'))}
+ new ResizeObserver(()=>shown&&draw(shown)).observe($('wave'));new ResizeObserver(()=>chart()).observe($('chart'))}
 function remember(was,slot=S.at[S.gun]){undo.push({gun:S.gun,slot,was});if(undo.length>100)undo.shift()}
 async function copy(t){try{await navigator.clipboard.writeText(t);$('said').textContent='Copied.'}catch{$('text').value=t;$('text').select();$('said').textContent='Copying is blocked here. The text is selected, so copy it by hand.'}}
 let painted='';
 function paint(){const o=cur(),slot=S.at[S.gun];
  for(const g in GUNS)press('gun-'+g,g===S.gun);for(const p in PLACES)press('place-'+p,p===S.place);for(const s of'AB')press('slot'+s,s===slot);
- for(const n in LABEL){$('s-'+n).value=o[n];const v=$('v-'+n);v.textContent=LABEL[n][3](+(+o[n]).toFixed(3));v.setAttribute('aria-label',LABEL[n][0]+' back to normal, now '+v.textContent);$('k-'+n).classList.toggle('on',o[n]!==KNOBS[n][2])}
+ for(const n in LABEL){$('s-'+n).value=o[n];const v=$('v-'+n);v.textContent=LABEL[n][3](+(+o[n]).toFixed(3));v.setAttribute('aria-label',LABEL[n][0]+' back to normal, now '+v.textContent);$('k-'+n).classList.toggle('on',o[n]!==mid(n))}
  $('k-spread').hidden=S.gun!=='shotgun_12_bird';$('k-spread').style.display=S.gun!=='shotgun_12_bird'?'none':'';
  $('dist').value=STEPS.indexOf(S.dist);$('metres').textContent=S.place==='urban'&&S.dist>STREET?STREET+' m (street end)':far(S.dist);$('dist').setAttribute('aria-valuetext',$('metres').textContent);
  $('auto').checked=S.auto;$('copyslot').textContent=slot==='A'?'Copy A over B':'Copy B over A';$('undo').disabled=!undo.length;
- if(painted!==S.gun){painted=S.gun;$('starts').innerHTML='<span>Start again from</span>'+starts(S.gun).map((s,i)=>`<button id="start-${i}">${s[0]}</button>`).join('');starts(S.gun).forEach((s,i)=>$('start-'+i).onclick=()=>{remember(JSON.stringify(cur()));S.set[S.gun][S.at[S.gun]]=read(s[1]).o;paint();one(0)})}
+ if(painted!==S.gun){painted=S.gun;$('starts').innerHTML='<span>Start again from</span>'+starts(S.gun).map((s,i)=>`<button id="start-${i}">${s[0]}</button>`).join('');starts(S.gun).forEach((s,i)=>$('start-'+i).onclick=()=>{remember(JSON.stringify(cur()));S.set[S.gun][S.at[S.gun]]={...read(s[1]).o,world:S.world};paint();one(0)})}
  if(document.activeElement!==$('text'))$('text').value=recipe();
- save()}
+ chart();save()}
 
 // ---- start
 async function start(kept){
@@ -179,8 +201,9 @@ async function start(kept){
   worker=new Worker(URL.createObjectURL(new Blob([await r.text(),'\n',JOB],{type:'text/javascript'})));
   worker.onerror=e=>fail(Error(e.message||'the simulator stopped'));
   worker.onmessage=e=>{const m=e.data;if(m.failed&&!m.id)return fail(Error(m.failed));
-   if(m.setup){const d=JSON.parse(m.setup);KNOBS=d.knobs;STARTS=d.starts;let saved=kept;if(!saved?.set)try{saved=JSON.parse(localStorage.getItem('gunchamber-workbench'))}catch{}
+   if(m.setup){const d=JSON.parse(m.setup);KNOBS=d.knobs;STARTS=d.starts;CARRY=d.carry;let saved=kept;if(!saved?.set)try{saved=JSON.parse(localStorage.getItem('gunchamber-workbench'))}catch{}
     restore(saved);build();$('main').hidden=false;$('fire').disabled=false;paint();refresh(false);window.claude?.hot?.snapshot?.(()=>S);return}
+   if(m.curves){curves=m.curves;chart();return}
    waiting.get(m.id)?.(m);waiting.delete(m.id)}
  }catch(e){fail(e)}}
 if(window.claude?.hot?.ready)window.claude.hot.ready(start);else start(window.claude?.hot?.data);

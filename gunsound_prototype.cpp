@@ -2015,7 +2015,7 @@ struct Direction {
     double powder = 1, barrel = 1, size = 1;                              // the gun: these change the simulation itself
     double punch = 0, weight = 0, fire = 0, length = 0, bright = 0, dirt = 0, film = 1, spread = 0;  // the shot
     double echo = 0, ring = 4;                                            // the place's answer
-    double loud = 0, fall = 0.5, air = 1.5;                               // how it changes with distance
+    double loud = 0, carry = 0, drop = 18, world = 1, air = 1.5;          // how it changes with distance
 };
 struct Knob { const char* name; double Direction::*at; double low, high, normal; };
 const std::vector<Knob> kKnobs = {
@@ -2033,9 +2033,32 @@ const std::vector<Knob> kKnobs = {
     {"powder", &Direction::powder, 0.5, 1.6, 1},   // times the normal charge
     {"barrel", &Direction::barrel, 0.3, 1.8, 1},   // times the normal length
     {"loud",   &Direction::loud,   -12, 6, 0},     // dB
-    {"fall",   &Direction::fall,   0, 1, 0.5},     // how much quieter with distance: 1 is what really happens
+    {"carry",  &Direction::carry,  100, 3000, 0},  // metres at which it is gone; 0 = the gun's own (kCarry)
+    {"drop",   &Direction::drop,   0, 36, 18},     // dB lost in the first 50 m
+    {"world",  &Direction::world,  0.25, 4, 1},    // stretches every distance beyond 50 m, for a bigger or smaller map
     {"air",    &Direction::air,    0, 10, 1.5},    // how much treble the air takes: 1 is what really happens
 };
+
+// How far each gun carries, in metres. Taste, not physics: a shot is heard from somewhat further than it is dangerous, and
+// the gaps are wide so that range is part of what a gun is.
+const std::map<std::string, double> kCarry = {
+    {"pistol_9mm", 300}, {"smg_9mm", 300}, {"pistol_45", 350}, {"shotgun_12", 450}, {"shotgun_12_slug", 500}, {"shotgun_12_bird", 450},
+    {"carbine_556", 700}, {"rifle_ak", 750}, {"rifle_308", 900}, {"gpmg_762", 900}, {"sniper_50", 1500}, {"hmg_50", 1500}};
+double carry_of(const std::string& gun, const Direction& d) {
+    const auto own = kCarry.find(gun);
+    return (d.carry > 0 ? d.carry : own == kCarry.end() ? 600 : own->second) * d.world;
+}
+
+// How many dB quieter a shot is at `metres`, in three stages. Up to 50 m it drops fast, so being close is frightening. Then
+// it falls slowly and its character changes instead. In the last 45% of its range it fades out, and at `carry` it is gone.
+double faded(double metres, double carry, double drop) {
+    if (metres >= carry) return INFINITY;
+    const double close = std::min(50.0, carry / 4);
+    const double near = std::clamp(std::log(metres / 2.4) / std::log(close / 2.4), 0.0, 1.0);
+    const double middle = std::max(0.0, std::log(metres / close) / std::log(carry / close));
+    const double end = std::max(0.0, (metres / carry - 0.55) / 0.45);
+    return drop * near + 13 * middle - 40 * std::log10(std::cos(kPi / 2 * end));
+}
 
 // Reads "rifle_308 punch=6 weight=4". Whatever is not named stays normal.
 bool read_recipe(const std::string& text, std::string& gun, Direction& d) {
@@ -2049,6 +2072,7 @@ bool read_recipe(const std::string& text, std::string& gun, Direction& d) {
         if (word.empty()) continue;
         const size_t equals = word.find('=');
         if (equals == std::string::npos) { if (!gun.empty()) return false; gun = word; continue; }
+        if (word.compare(0, equals, "fall") == 0) continue;  // from before carry and drop replaced it
         const Knob* knob = nullptr;
         for (auto& k : kKnobs) if (word.compare(0, equals, k.name) == 0) knob = &k;
         char* rest = nullptr;
@@ -2079,7 +2103,7 @@ public:
             own_level += 13 * std::log10(blast / normal_[g.name]);
         }
         trim_start(mix);
-        record_directed(mix, d, facts.blast, from, own_level);
+        record_directed(mix, d, facts.blast, from, own_level - faded(from, carry_of(g.name, d), d.drop));
         trim_end(mix);
         return mix;
     }
@@ -2126,8 +2150,9 @@ private:
         }
         const Vec muzzle{0, 0, 1.5};
         const double travel = length(ear - muzzle), skip = std::max(0.0, travel - 4);
+        const double air = metres > 2.5 ? d.air / d.world : 1, usual = Direction().air / d.world;
         char key[160];
-        snprintf(key, sizeof key, "%s %.1f %.1f %.2f", place.c_str(), metres <= 0 ? 0.0 : std::max(metres, 2.5), brake, metres > 2.5 ? d.air : 1.0);
+        snprintf(key, sizeof key, "%s %.1f %.1f %.2f", place.c_str(), metres <= 0 ? 0.0 : std::max(metres, 2.5), brake, air);
         const std::string whole = std::string(key) + " " + std::to_string(d.echo) + " " + std::to_string(d.ring);
         if (room_ && room_key_ == whole) return *room_;
         const Heard* heard = nullptr;
@@ -2136,10 +2161,9 @@ private:
             Rng rng(1234);  // the place stays the same between guns and shots
             if (heard_.size() >= 4) heard_.erase(heard_.begin());
             const Response scene = scenery(place, muzzle, ear, true, brake, rng, skip).take();
-            Impulses echoes = impulses(scene, skip, metres > 2.5 ? d.air : 1);
+            Impulses echoes = impulses(scene, skip, air);
             // The level is set afterwards, which would undo what the air takes, so measure that here.
-            const double normal = Direction().air;
-            const double dimmed = metres > 2.5 && d.air != normal ? 20 * std::log10(carried(echoes) / carried(impulses(scene, skip, normal))) : 0;
+            const double dimmed = metres > 2.5 && air != usual ? 20 * std::log10(carried(echoes) / carried(impulses(scene, skip, usual))) : 0;
             heard_.push_back({key, std::move(echoes), (travel - skip) / kSound, dimmed});
             heard = &heard_.back();
         }
@@ -2224,7 +2248,7 @@ private:
             if (d.weight != 0) c = shelf(std::move(c), false, 130, d.weight);
         }
         // Bigger blasts are louder, by less than in reality. The middle of the sound sets the level: bass has energy, not loudness.
-        const double level = -16 + 7 * std::log10(blast / kReferenceBlast) + d.loud - d.fall * away + own_level;
+        const double level = -16 + 7 * std::log10(blast / kReferenceBlast) + d.loud + own_level;
         round_off_peaks(mix, std::pow(10, level / 20) / std::max(1e-9, heard_level(mix, 0.005, 0.405)));
     }
 };
@@ -2258,8 +2282,8 @@ int render_recipes(const std::filesystem::path& dir, const std::string& file, co
         Direction d;
         if (!read_recipe(line, gun, d)) { printf("line %d is not a recipe: %s\n", number, line.c_str()); return 1; }
         const Gun& g = *std::find_if(kGuns.begin(), kGuns.end(), [&](auto& x) { return x.name == gun; });
-        for (int metres : {0, 5, 25, 100, 300, 800}) {
-            if ((place == "urban" && metres > 130) || (place == "indoor" && metres > 24)) continue;
+        for (int metres : {0, 5, 25, 50, 100, 200, 400, 800, 1200}) {
+            if (metres >= carry_of(gun, d) || (place == "urban" && metres > 130) || (place == "indoor" && metres > 24)) continue;
             const auto mix = bench.render(g, d, place, metres);
             write_wav(dir / (std::to_string(number) + "_" + gun + "_" + place + "_" + std::to_string(metres) + "m.wav"), {&mix[0], &mix[1]});
         }
