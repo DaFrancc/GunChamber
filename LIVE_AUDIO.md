@@ -38,6 +38,8 @@ Only the page's live style works this way. Its other styles need clips that are 
   sounds only on a block or frame boundary makes automatic fire uneven.
 - **Echo in short and long pieces (`LiveEcho`).** Short pieces make it answer at once. Long pieces are far cheaper, and
   their work is spread over eight blocks so that no block is much slower than the rest.
+- **Skip what is silent.** Air takes the treble out of the late echo, so those pieces stop at the highest pitch that is
+  left (120 dB down). An echo that has rung out costs almost nothing until the next shot.
 - **Keep the surroundings, redo only the paths (`Scene::move`).** Runs on a background thread.
 - **Loops the compiler can run on many values at once.** Plain arrays, no branches, `#pragma omp simd`, and `fast_exp`,
   `fast_log` and `fast_tanh` in place of the library's.
@@ -49,6 +51,8 @@ Only the page's live style works this way. Its other styles need clips that are 
 - `fast_exp`, `fast_log` and `fast_sin_turns` rely on exact floating-point order. Do not build them with `-ffast-math`
   or `/fp:fast`.
 - It has been built with GCC and Clang on Linux only. Without `-fopenmp-simd` it still works, but may be much slower.
+- Live guns use coarser gas cells late in the shot. That must wait until the pressure at the muzzle has dropped. Going by
+  time alone added false bass to the .50s.
 - A block is 512 samples (`kBlock`). A mixer that works in smaller pieces, such as Assisi's 256, needs that changed.
 
 ## Not ready
@@ -68,7 +72,7 @@ On one core of a 2.1 GHz server:
 | | Time |
 |---|---|
 | Load a saved gun (0.4 to 2.1 MB), once the system has the file in memory | under 0.5 ms |
-| Prepare a gun from its settings | 100 to 200 ms |
+| Prepare a gun from its settings | 40 to 120 ms, and about 200 ms for the .50s |
 | The field that guns are prepared in, once for all of them | about 140 ms |
 | Prepare all ten guns on four cores | about 0.5 s |
 
@@ -81,10 +85,10 @@ One core of a 2.1 GHz server, 10.7 ms blocks, from `tools/bench_live.cpp` with t
 
 | | Mean per block |
 |---|---|
-| Echo alone | 0.08 ms |
-| 1 gun at 800 rounds a minute | 0.09 ms |
-| 10 guns | 0.14 ms |
-| 50 guns | 0.33 ms |
+| Nothing playing | 0.004 ms |
+| 1 gun at 800 rounds a minute | 0.05 ms |
+| 10 guns | 0.08 ms |
+| 50 guns | 0.23 ms |
 
-The slowest block seen took 3.7 ms. Moving the listener takes about 30 ms on a background thread. Heavier guns cost more,
+The slowest block in the last runs took 0.8 ms, and 3.7 ms in earlier ones on this shared server. Moving the listener takes about 30 ms on a background thread. Heavier guns cost more,
 because their shots last longer.
