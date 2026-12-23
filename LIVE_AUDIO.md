@@ -85,10 +85,9 @@ On one core of a 2.1 GHz server:
 
 | | Time |
 |---|---|
-| Load a saved gun (0.1 to 0.9 MB), once the system has the file in memory | under 0.5 ms |
-| Prepare a gun from its settings | 40 to 120 ms, and about 200 ms for the .50s |
+| Load a saved gun (0.5 to 1.6 MB, about 11 MB for all twelve), once the system has the file in memory | 0.3 ms on average, 0.9 ms at worst |
+| Prepare a gun from its settings | 80 to 160 ms, and about 400 ms for the .50s |
 | The field that guns are prepared in, once for all of them | about 140 ms |
-| Prepare all ten guns on four cores | about 0.5 s |
 
 `./gunsound OUT_DIR all field live` writes the twelve `.gun` files. A file from another version is refused, so change
 `kMagic` whenever the layout changes.
@@ -101,8 +100,8 @@ One core of a 2.1 GHz server, 10.7 ms blocks, from `tools/bench_live.cpp` with t
 |---|---|
 | Nothing playing | 0.004 ms |
 | 1 gun at 800 rounds a minute | 0.05 ms |
-| 10 guns | 0.05 ms |
-| 50 guns | 0.06 ms |
+| 10 guns | 0.06 to 0.07 ms |
+| 50 guns | 0.08 to 0.09 ms |
 
 The slowest block in the last runs took 1.5 ms, and 3.7 ms in earlier ones on this shared server. Moving the listener
 takes about 30 ms on a background thread.
