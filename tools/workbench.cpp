@@ -32,7 +32,7 @@ EMSCRIPTEN_KEEPALIVE const char* gc_setup() {
     }
     s += "],\"own\":{";
     for (auto& [gun, own] : kFalloff) {
-        snprintf(line, sizeof line, "%s\"%s\":{\"carry\":%g,\"drop\":%g,\"fade\":%g}", gun == kFalloff.begin()->first ? "" : ",", gun.c_str(), own.carry, own.drop, own.fade);
+        snprintf(line, sizeof line, "%s\"%s\":{\"carry\":%g,\"drop\":%g,\"fade\":%g,\"body\":%g}", gun == kFalloff.begin()->first ? "" : ",", gun.c_str(), own.carry, own.drop, own.fade, body_of(gun, {}));
         s += line;
     }
     return (s += "}}").c_str();

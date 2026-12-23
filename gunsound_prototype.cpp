@@ -2013,7 +2013,7 @@ void render_live(const std::filesystem::path& dir, const std::string& gun, const
 // through the realistic path untouched, so each control is a step away from a real gun rather than a replacement for one.
 struct Direction {
     double powder = 1, barrel = 1, size = 1;                              // the gun: these change the simulation itself
-    double punch = 0, weight = 0, fire = 0, length = 0, bright = 0, dirt = 0, film = 1, spread = 0;  // the shot
+    double punch = 0, weight = 0, fire = 0, length = 0, bright = 0, dirt = 0, film = 1, spread = 0, body = -1;  // the shot
     double echo = 0, ring = 4;                                            // the place's answer
     double loud = 0, carry = 0, drop = -1, fade = -1, world = 1, air = 1.5; // how it changes with distance
 };
@@ -2021,6 +2021,7 @@ struct Knob { const char* name; double Direction::*at; double low, high, normal;
 const std::vector<Knob> kKnobs = {
     {"punch",  &Direction::punch,  -20, 15, 0},    // dB on the first few milliseconds
     {"weight", &Direction::weight, -12, 15, 0},    // dB of low end, added after the overload so it cannot smother the rest
+    {"body",   &Direction::body,   0, 20, -1},     // dB of chest, 150 to 600 Hz: what a wide barrel sounds like; -1 = the gun's own
     {"length", &Direction::length, 0, 0.8, 0},     // seconds the burning gas lingers (down 20 dB); 0 = as simulated
     {"fire",   &Direction::fire,   0, 30, 0},      // dB of gas noise. A real gun has so little that less is not heard
     {"bright", &Direction::bright, -12, 12, 0},    // dB of treble
@@ -2066,6 +2067,10 @@ double faded(double metres, const Falloff& f) {
     return f.drop * near + f.fade * middle - 30 * std::log10(std::cos(kPi / 2 * end));
 }
 
+// Recordings of shotguns, and the ones in other games, are strongest at 160 to 640 Hz. The simulated blast is a sharp crack
+// with a hole there, partly from the ground reflection, which made a shotgun sound like a pistol.
+double body_of(const std::string& gun, const Direction& d) { return d.body >= 0 ? d.body : gun.compare(0, 7, "shotgun") == 0 ? 10 : 0; }
+
 // Reads "rifle_308 punch=6 weight=4". Whatever is not named stays normal.
 bool read_recipe(const std::string& text, std::string& gun, Direction& d) {
     d = {};
@@ -2109,7 +2114,7 @@ public:
             own_level += 13 * std::log10(blast / normal_[g.name]);
         }
         trim_start(mix);
-        record_directed(mix, d, facts.blast, from, own_level - faded(from, falloff_of(g.name, d)));
+        record_directed(mix, d, facts.blast, from, own_level - faded(from, falloff_of(g.name, d)), body_of(g.name, d));
         trim_end(mix);
         return mix;
     }
@@ -2202,6 +2207,29 @@ private:
             const double peak = std::max(1e-9, peak_of(x));
             size_t front = 0;
             while (front < x.size() && std::fabs(x[front]) < 0.1 * peak) ++front;
+            if (const double body = body_of(g.name, d); body > 0) {
+                // A slow copy of the blast for the push, and slowed gas noise for the breath behind it.
+                const double strong = body / 10;
+                Signal push = slowed(s.blast, 2.6 * d.size);
+                add_at(x, push, front, 0.3 * strong * peak / std::max(1e-9, peak_of(push)));
+                own.seed(voice_of(g.name) + 50 + k);
+                Signal breath(size_t(0.4 * kRate), 0.0);
+                for (double t = 0; t < 0.3; t += -std::log(uniform(own)) / 700) {
+                    const Signal& jet = s.jets[size_t(uniform(own) * kTakes) % kTakes];
+                    const double slow = d.size * 6, level = gaussian(own) * std::min(1.0, t / 0.003 + 0.3) * std::exp(-t / 0.03);
+                    const size_t at = size_t(t * kRate), n = std::min(size_t(jet.size() * slow), breath.size() - at);
+                    for (size_t i = 0; i + 1 < n; ++i) {
+                        const double from = i / slow;
+                        const size_t j = size_t(from);
+                        if (j + 1 < jet.size()) breath[at + i] += level * (jet[j] + (from - j) * (jet[j + 1] - jet[j]));
+                    }
+                }
+                breath = filtered(filtered(std::move(breath), true, 130 / d.size), false, 600 / d.size);
+                double energy = 0;
+                const size_t early = size_t(0.05 * kRate);
+                for (size_t i = 0; i < early; ++i) energy += breath[i] * breath[i];
+                add_at(x, breath, front, 0.035 * strong * peak / std::max(1e-9, std::sqrt(energy / early)));
+            }
             if (d.length > 0.01) {
                 // The gas keeps burning: copies of the gun's own jet, one after another, slowing down as it cools. Because it
                 // is made of the jet it has the gun's colour, and keeps some treble instead of becoming a rumble.
@@ -2236,7 +2264,7 @@ private:
         return out;
     }
 
-    static void record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres, double own_level) {
+    static void record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres, double own_level, double body) {
         const Recorder &plain = kRecorders[0], &movie = kRecorders[1];
         auto between = [&](double Recorder::*what) { return plain.*what + d.film * (movie.*what - plain.*what); };
         Recorder r{"directed", between(&Recorder::overload_db), between(&Recorder::ratio), between(&Recorder::threshold), between(&Recorder::release),
@@ -2246,11 +2274,13 @@ private:
         r.overload_db -= std::min(0.6 * r.overload_db, 0.4 * away);
         r.finish_db -= std::min(0.5 * r.finish_db, 0.2 * away);
         if (d.bright > 0) r.low_pass = std::min(16000.0, r.low_pass * std::pow(2, d.bright / 6));
+        r.low_pass *= std::pow(2, 0.06 * body);  // the body belongs under the crack, not over it
         record(mix, r, std::max(0.0, 20 * std::log10(blast / kReferenceBlast)), d.dirt);
         const double punch = (std::pow(10, d.punch / 20) - 1) / (1 + metres / 60);
         for (auto& c : mix) {
             if (d.punch != 0) for (size_t i = size_t(0.004 * kRate), n = 0; i < c.size() && n < size_t(0.08 * kRate); ++i, ++n) c[i] *= 1 + punch * std::exp(-double(n) / (0.009 * kRate));
             if (d.bright != 0) c = shelf(std::move(c), true, 2500, d.bright);
+            if (body > 0) c = shelf(peaking(std::move(c), 210, 0.5 * body, 0.6), true, 2200, 0.4 * body);
             if (d.weight != 0) c = shelf(std::move(c), false, 130, d.weight);
         }
         // Bigger blasts are louder, by less than in reality. The middle of the sound sets the level: bass has energy, not loudness.
@@ -2272,9 +2302,10 @@ const std::vector<Start> kStarts = {
     {"Realistic",   "sniper_50"},
     {"Punchy",      "sniper_50 punch=8 weight=2 length=0.20 size=1.15 echo=4"},
     {"Heavy",       "sniper_50 punch=5 weight=4 loud=-1 length=0.45 fire=5 size=1.45 bright=2 dirt=4 echo=7"},
-    {"Realistic",   "shotgun_12_bird"},
-    {"Punchy",      "shotgun_12_bird punch=6 weight=5 length=0.08 spread=0.4 echo=-4"},
-    {"Heavy",       "shotgun_12_bird punch=4 weight=8 length=0.16 spread=0.7 fire=6 size=1.25 dirt=4 echo=-2"},
+    {"Realistic",   "shotgun_12_bird body=0"},
+    {"Boom",        "shotgun_12_bird body=13 weight=4 punch=3 length=0.12 size=1.15 dirt=2"},
+    {"Blast",       "shotgun_12_bird body=13 fire=8 spread=0.35 length=0.10 punch=4 dirt=4 echo=-2"},
+    {"Slam",        "shotgun_12_bird body=10 punch=10 weight=3 length=0.05 spread=0.2 echo=-4 ring=2"},
     {"Realistic",   "pistol_9mm"},
     {"Punchy",      "pistol_9mm punch=8 weight=3 length=0.06 echo=-4"},
     {"Heavy",       "pistol_9mm punch=5 weight=6 length=0.12 fire=3 size=1.15 dirt=3"},
