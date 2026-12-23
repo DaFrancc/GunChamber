@@ -121,6 +121,8 @@ const std::vector<Gun> kGuns = {
     {"carbine_556",  5.70e-3, 0.340, 1.90e-6, 1.68e-3,  4.0e-3, 880, 25e6, Action::Gas,    0.8, 23e-3, 800},
     {"sniper_50",   12.95e-3, 1.000, 18.0e-6, 15.0e-3, 42.8e-3, 860, 25e6, Action::Gas,    1.8, 58e-3, 0, 1},
     {"shotgun_12",  18.50e-3, 0.660, 8.00e-6, 1.70e-3, 35.0e-3, 400,  4e6, Action::Manual, 1.1, 18e-3},
+    {"shotgun_12_slug", 18.50e-3, 0.660, 8.00e-6, 2.30e-3, 28.0e-3, 490, 4e6, Action::Manual, 1.1, 20e-3},
+    {"shotgun_12_bird", 18.50e-3, 0.660, 8.00e-6, 1.50e-3, 32.0e-3, 365, 4e6, Action::Manual, 1.1, 18e-3},
     {"pistol_9mm",   9.02e-3, 0.095, 0.60e-6, 0.40e-3,  8.0e-3, 360, 12e6, Action::Slide,  0.6, 15e-3},
     {"pistol_45",   11.48e-3, 0.108, 1.00e-6, 0.42e-3, 14.9e-3, 255,  8e6, Action::Slide,  0.75, 17e-3},
     {"rifle_ak",     7.87e-3, 0.370, 2.00e-6, 1.60e-3,  8.0e-3, 715, 25e6, Action::Gas,    1.0,  26e-3, 640},
@@ -137,6 +139,7 @@ const std::vector<Gun> kGuns = {
 struct Character {
     double scale;                          // stretches the shot in time: above 1 is lower and bigger
     double snap_level, snap_ms;            // a hard supersonic-style crack on the front, relative to the blast peak
+    double pellets, pellet_ms;             // how many cracks share it, and how long they take to pass: 1 is one bullet or slug
     double weight_scale, weight_level;     // a slowed-down copy underneath: chest and low end
     double roar_scale, roar_level;         // the burning gas, slowed down: a rough, fiery body after the attack
     double thump_hz, thump_level, thump_seconds;  // pitched body
@@ -146,24 +149,29 @@ struct Character {
     double drive_db;                       // overload: more is denser and longer, less is cleaner
     // The gun's own tone. It is applied after the overload, which would otherwise flatten it and make all guns alike.
     double low_hz, low_db, high_hz, high_db;      // raises or lowers everything below and above
-    double tone_hz, tone_db, tone_q;       // where the gun speaks
+    // Its voice: two resonances, which is also how people tell vowels apart. Kept low enough to survive distance and walls.
+    double tone_hz, tone_db, tone_q, voice_hz, voice_db;
     double tail_db, tail_seconds;          // echo level and an extra decay time (0 = leave alone)
     double loudness_db;                    // loudness above 250 Hz over the first 0.4 s, which sets the order of power
     double attack_db;                      // extra punch in the first few milliseconds of every round
 };
 struct NamedCharacter { std::string gun; Character c; };
 const std::vector<NamedCharacter> kCharacters = {
-    //                size  snap        weight      roar        thump             late   hold   fall   grit      drive  low       high       tone           tail     loud   attack
-    {"sniper_50",   {1.10, 1.5, 0.45,  2.2, 0.80,  5.0, 1.00,   46, 0.25, 0.120,  0.050, 0.060, 0.220,   0, 0,    3,   90, 5,  2500, 4,   700, 4, 0.7,  9, 0.0,  -15.5, 4}},
-    {"hmg_50",      {1.40, 0.4, 0.40,  1.9, 0.70,  3.0, 0.90,   60, 0.20, 0.080,  0,     0.035, 0.080,  38, 0.35, 6,  110, 3,  2200,-3,   300, 6, 0.8,  2, 2.4,  -15.5, 3}},
-    {"shotgun_12",  {1.50, 0.0, 0.30,  1.8, 0.50,  4.0, 1.60,   90, 0.08, 0.060,  0,     0.050, 0.060,   0, 0,   10,  120,-1,  5000, 1,   560, 5, 0.5,  2, 1.8,  -16.0, 0}},
-    {"gpmg_762",    {1.20, 0.2, 0.28,  1.6, 0.60,  2.5, 0.45,  115, 0.20, 0.045,  0,     0.020, 0.045,   0, 0,    4,  110, 1,  1800,-7,   330,10, 1.3,  1, 2.0,  -17.5, 2}},
-    {"rifle_308",   {0.85, 1.2, 0.30,  1.0, 0.00,  1.0, 0.00,  150, 0.05, 0.040,  0,     0.006, 0.025,   0, 0,   -5,  160,-5,  3000, 3,  1900, 6, 0.8, 13, 0.0,  -18.5, 4}},
-    {"rifle_ak",    {1.15, 0.0, 0.28,  1.6, 0.40,  3.0, 0.90,  135, 0.10, 0.045,  0,     0.045, 0.060,  68, 0.85, 9,  150,-2,  3500,-9,   780,11, 1.5,  0, 1.8,  -18.0, 1}},
-    {"carbine_556", {0.70, 0.9, 0.18,  1.5, 0.15,  2.0, 0.15,  230, 0.05, 0.030,  0,     0.012, 0.030,   0, 0,    2,  280,-9,  3000, 9,  4300, 6, 1.2,  3, 2.2,  -19.0, 3}},
-    {"pistol_45",   {1.25, 0.0, 0.25,  1.7, 0.50,  4.0, 0.30,  190, 0.25, 0.040,  0,     0.014, 0.035,   0, 0,    2,  120, 0,  1600,-10,  430,10, 1.3,  2, 1.8,  -20.0, 2}},
-    {"smg_9mm",     {1.00, 0.0, 0.20,  1.5, 0.30,  2.5, 0.50,  220, 0.08, 0.025,  0,     0.014, 0.014,   0, 0,    4,  220,-6,  1800,-14,  720, 9, 1.5, -5, 1.2,  -21.0, 0}},
-    {"pistol_9mm",  {0.78, 0.7, 0.18,  1.6, 0.30,  3.0, 0.30,  300, 0.08, 0.025,  0,     0.010, 0.022,   0, 0,    1,  300,-7,  5000, 2,  2000,10, 1.3,  4, 1.7,  -20.0, 3}},
+    // Strongest first. The rule games teach: less power is higher and fades sooner, more power is lower and fades later.
+    // Shotguns break it: deep, but over quickly. On top of the rule, every gun has a voice and a texture of its own.
+    //                  size  snap        pellets  weight     roar        thump              late   hold,fall      grit      drive  low          high            voice                           tail        loud   attack
+    {"sniper_50",      {1.1,  1.5, 0.45,  1, 0,  2.2, 0.8,  9, 1,  46, 0.25, 0.2,  0.055,  0.1, 0.4,  0, 0,  6,  150, 0.728,  1300, -15,  150, 6, 1.2, 620, 5,  -14, 0,  -15,  4}},
+    {"hmg_50",         {1.4,  0.4, 0.4,  1, 0,  1.9, 0.7,  4.5, 0.9,  58, 0.22, 0.159,  0,  0.0898, 0.27,  30, 0.7,  8,  150, 4.19,  1000, -12,  170, 9, 1.8, 440, 7,  -14, 2.4,  -15.5,  3}},
+    {"shotgun_12_slug",{1.6,  1, 0.35,  1, 0,  2, 0.9,  5.45, 1.1,  58, 0.22, 0.123,  0,  0.0749, 0.139,  0, 0,  9,  150, 1.25,  1000, -11,  240, 8, 1.2, 520, 3,  -9.51, 1.8,  -15,  3}},
+    {"shotgun_12",     {1.5,  0.35, 0.16,  9, 4,  1.8, 0.6,  5.09, 2,  70, 0.05, 0.0981,  0,  0.0867, 0.113,  0, 0,  11,  150, 3.94,  900, -14,  210, 7, 0.6, 520, 3,  -17, 1.6,  -15.5,  0}},
+    {"shotgun_12_bird",{1.25,  0.9, 0.07,  60, 14,  1.6, 0.4,  4.58, 2,  90, 0.08, 0.108,  0,  0.0915, 0.128,  0, 0,  10,  150, 1.71,  1900, -9.89,  700, 2, 0.5, 2600, 3,  -12.5, 1.4,  -16.5,  0}},
+    {"gpmg_762",       {1.25,  0.2, 0.28,  1, 0,  1.6, 0.6,  4.34, 0.6,  88, 0.22, 0.13,  0,  0.0781, 0.256,  52, 0.75,  7,  150, -2,  1100, -6.05,  330, 13, 2.2, 760, 11,  -14, 2.2,  -17,  2}},
+    {"rifle_308",      {1.05,  1.2, 0.35,  1, 0,  1.8, 0.45,  4.11, 0.35,  92, 0.15, 0.14,  0.022,  0.0493, 0.27,  0, 0,  4,  150, -3,  1600, -5,  430, 8, 1.6, 1900, 6,  -7.34, 0,  -17,  4}},
+    {"rifle_ak",       {1.1,  0.2, 0.28,  1, 0,  1.6, 0.45,  6.4, 0.9,  110, 0.16, 0.159,  0,  0.1, 0.341,  72, 0.8,  9,  150, 1,  1500, -5.5,  700, 12, 2.2, 1200, 8,  -14, 2,  -17.5,  1}},
+    {"carbine_556",    {0.85,  0.9, 0.2,  1, 0,  1.6, 0.4,  4.29, 0.5,  140, 0.14, 0.128,  0,  0.0585, 0.247,  0, 0,  6,  150, -5,  2500, 5.4,  1450, 12, 2.2, 250, 7,  -8.78, 2.2,  -18,  3}},
+    {"pistol_45",      {1.15,  0, 0.25,  1, 0,  1.7, 0.5,  5.53, 0.4,  150, 0.28, 0.0947,  0,  0.035, 0.137,  0, 0,  6,  150, -10,  1500, 4,  900, 14, 2.8, 300, 6,  -14, 1.8,  -19,  2}},
+    {"smg_9mm",        {0.95,  0, 0.2,  1, 0,  1.6, 0.45,  4.49, 0.7,  190, 0.14, 0.0859,  0,  0.045, 0.125,  105, 0.95,  7,  150, -5,  2200, 0.371,  1500, 14, 2.8, 600, 6,  -12.8, 1.4,  -20,  1}},
+    {"pistol_9mm",     {0.8,  0.6, 0.18,  1, 0,  1.6, 0.45,  4.61, 0.45,  210, 0.16, 0.0893,  0,  0.05, 0.15,  0, 0,  5,  150, -7,  2500, 8,  2100, 13, 2.4, 1100, 8,  -4.54, 1.6,  -19.5,  2}},
 };
 
 // ---------------------------------------------------------------- stage 1: interior ballistics
@@ -887,7 +895,7 @@ Signal slowed(const Signal& x, double scale) {
 // Game style: layer one simulated shot into its gun's character. `jets` are the takes' jet noise on its own.
 // How much of the noise in a shot is the gun's own, the same every time. The rest is new for every round. People learn a gun
 // by hearing the same thing again, but copies that match exactly sound like a machine once it fires fast.
-constexpr double kOwn = 0.85, kNew = 0.52678;  // the squares add up to 1, so the noise stays as strong
+constexpr double kOwn = 0.9, kNew = 0.43589;  // the squares add up to 1, so the noise stays as strong
 
 // `own` makes the noise that every shot of this gun shares.
 void add_character(Takes& takes, const Takes& jets, const Character& c, Rng& own, Rng& rng, int count = kTakes) {
@@ -904,10 +912,14 @@ void add_character(Takes& takes, const Takes& jets, const Character& c, Rng& own
         };
         mix(slowed(takes[k], c.weight_scale), c.weight_level);
         mix(slowed(jets[k], c.roar_scale), c.roar_level);
-        // The crack is an N-shaped pulse like a real one.
+        // The crack is an N-shaped pulse like a real one. Shot from a shotgun makes many small ones, which tear instead of snap.
         if (c.snap_level > 0) {
-            const double n = c.snap_ms / 1000 * kRate * (0.97 + 0.06 * uniform(rng));
-            for (int i = 0; i < n; ++i) x[i] += c.snap_level * peak * (1 - 2 * i / n);
+            const double n = c.snap_ms / 1000 * kRate * (0.97 + 0.06 * uniform(rng)), size = c.snap_level * peak / std::sqrt(c.pellets);
+            for (int shot = 0; shot < int(c.pellets); ++shot) {
+                const size_t at = shot ? size_t(c.pellet_ms / 1000 * kRate * std::pow(uniform(own), 1.5)) : 0;
+                const double much = size * (shot ? 0.5 + uniform(own) : 1);
+                for (int i = 0; i < n && at + i < x.size(); ++i) x[at + i] += much * (1 - 2 * i / n);
+            }
         }
         // The thump starts high and drops. Its pitch wanders and half of it is low noise: a clean tone sounds like a drum machine.
         const size_t body_end = late + size_t(9 * c.thump_seconds * kRate);
@@ -1221,7 +1233,7 @@ void round_off_peaks(std::array<Signal, 2>& x, double gain) {
 // The gun's own tone, for after the overload.
 Signal toned(Signal x, const Character& c) {
     x = shelf(shelf(std::move(x), false, c.low_hz, c.low_db), true, c.high_hz, c.high_db);
-    return peaking(std::move(x), c.tone_hz, c.tone_db, c.tone_q);
+    return peaking(peaking(std::move(x), c.tone_hz, c.tone_db, c.tone_q), c.voice_hz, c.voice_db, c.tone_q);
 }
 
 void finish_game(std::array<Signal, 2>& mix, const Character& c, const std::vector<Round>& rounds, Parts* parts = nullptr, Chain* chain = nullptr) {

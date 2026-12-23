@@ -33,7 +33,7 @@ Only the page's live style works this way. Its other styles need clips that are 
 - **Save what was slow to make (`LiveGun::save` and `load`).** The game loads small files and never runs the simulation.
 - **Do the slow work at load, and only blend when it plays.** This gained more than all the faster code together.
 - **Most of the noise belongs to the gun (`kOwn`, `kNew`).** With new noise for every shot, two shots of one gun differed as
-  much as two guns, so nobody could learn them. Now about 72% of the noise is the same every time.
+  much as two guns, so nobody could learn them. Now about 81% of the noise is the same every time.
 - **Tone after overload (`toned`).** Overload flattens whatever tone goes into it, which makes every gun alike.
 - **Nothing on the audio thread allocates, locks or waits.** `LiveMixer` has a fixed set of shots, and every buffer is
   made before playing.
@@ -47,6 +47,18 @@ Only the page's live style works this way. Its other styles need clips that are 
 - **Loops the compiler can run on many values at once.** Plain arrays, no branches, `#pragma omp simd`, and `fast_exp`,
   `fast_log` and `fast_tanh` in place of the library's.
 - **Flush numbers too small to hear to zero.** They made some blocks four times slower.
+
+- **Two resonances per gun (`Character`'s voice), kept low.** Air removes treble first. In a test that named the gun from
+  one shot, guns told apart by treble were lost in woods and streets even at 100 m.
+
+## How the game style is tuned
+
+Weaker guns are higher and fade sooner. Stronger guns are lower and fade later. Shotguns are deep but over quickly. All of
+it is in `kCharacters`. The shells `shotgun_12_slug` and `shotgun_12_bird` are guns of their own there and in `kGuns`.
+
+A program compared 150 shots in five places, with some added noise, against each gun learned at 5 m in the open field.
+It named 142 correctly from 100 m and 139 from 300 m, against 100 and 95 before this tuning. That is a program, not a
+person: it says the guns differ enough, not that they sound good.
 
 ## Before copying
 
@@ -78,7 +90,7 @@ On one core of a 2.1 GHz server:
 | The field that guns are prepared in, once for all of them | about 140 ms |
 | Prepare all ten guns on four cores | about 0.5 s |
 
-`./gunsound OUT_DIR all field live` writes the ten `.gun` files. A file from another version is refused, so change
+`./gunsound OUT_DIR all field live` writes the twelve `.gun` files. A file from another version is refused, so change
 `kMagic` whenever the layout changes.
 
 ## Measured
