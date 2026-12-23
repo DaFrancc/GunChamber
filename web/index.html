@@ -90,7 +90,8 @@ echo:['Echo level','',.5,db],
 ring:['Echo length','How soon the echo is gone',.1,v=>v>=4?'full':v.toFixed(1)+' s']}],
 ['Distance',{
 carry:['How far it carries','Silent beyond this. It fades out over the last stretch',25,v=>S.world===1?v+' m':v+' m × '+S.world+' = '+Math.round(v*S.world)+' m'],
-drop:['Drop up close','How much quieter it gets in the first 50 m',1,v=>v+' dB'],
+drop:['Drop up close','How much quieter it gets in the first 50 m',.5,v=>v+' dB'],
+fade:['Drop further out','How much quieter it gets after that, until it fades out',.5,v=>v+' dB'],
 world:['World size, all guns','Stretches every distance for a bigger or smaller map',.05,times],
 air:['Air dulls the sound','How much treble is lost on the way. 1 × is what really happens',.1,v=>v.toFixed(1)+' ×']}]];
 const LABEL=Object.assign({},...GROUPS.map(g=>g[1])),FAR=Object.keys(GROUPS.at(-1)[1]);
@@ -105,8 +106,9 @@ const fresh=()=>({gun:'rifle_308',place:'field',dist:5,auto:true,world:1,at:{},s
 const read=line=>{const [gun,...w]=line.trim().split(/[\s,]+/);if(!GUNS[gun])return null;const o={};for(const x of w){const m=/^(\w+)=(-?[\d.]+)$/.exec(x);if(!m||!Number.isFinite(+m[2]))return null;if(m[1]==='fall')continue;if(!KNOBS[m[1]])return null;o[m[1]]=+m[2]}return{gun,o:clean(o,gun)}};
 const starts=gun=>STARTS.filter(s=>s[1].split(' ')[0]===gun);
 function restore(saved){S=Object.assign(fresh(),saved&&typeof saved==='object'?saved:{});if(!GUNS[S.gun])S.gun='rifle_308';if(!PLACES[S.place])S.place='field';if(!STEPS.includes(S.dist))S.dist=5;
- const old=S.set||{},at=S.at||{};S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
-const save=()=>{try{localStorage.setItem('gunchamber-workbench',JSON.stringify(S))}catch{}};
+ const old=S.set||{},at=S.at||{};if(!(S.v>=2))for(const g in old)for(const s in old[g])if(old[g][s]?.drop===18)delete old[g][s].drop;S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
+const kept=()=>({...S,v:2,set:Object.fromEntries(Object.keys(GUNS).map(g=>[g,Object.fromEntries(['A','B'].map(s=>[s,Object.fromEntries(Object.entries(S.set[g][s]).filter(([n,v])=>v!==mid(n,g)))]))]))});
+const save=()=>{try{localStorage.setItem('gunchamber-workbench',JSON.stringify(kept()))}catch{}};
 const cur=(g=S.gun)=>S.set[g][S.at[g]];
 const recipe=(g=S.gun)=>[g,...Object.entries(cur(g)).filter(([n,v])=>v!==mid(n,g)).map(([n,v])=>n+'='+ +v.toFixed(3))].join(' ');
 
@@ -145,7 +147,7 @@ function draw(m){shown=m;const c=$('wave'),w=c.clientWidth,h=c.clientHeight,k=de
 
 // ---- the drop-off chart: distance across (each step doubles it), loudness up
 let curves,asked='',from=2.4,to=2000;
-function chart(){const key=Object.keys(GUNS).map(g=>cur(g).carry+' '+cur(g).drop+' '+S.world).join();
+function chart(){const key=Object.keys(GUNS).map(g=>cur(g).carry+' '+cur(g).drop+' '+cur(g).fade+' '+S.world).join();
  if(key!==asked){asked=key;to=Math.max(...Object.keys(GUNS).map(g=>reach(g)))*1.15;worker.postMessage({curves:Object.keys(GUNS).map(g=>recipe(g)),at:Array.from({length:161},(_,i)=>from*(to/from)**(i/160))})}
  if(!curves)return;const c=$('chart'),w=c.clientWidth,h=246,b=h-78,X=d=>4+(w-8)*Math.log(Math.max(d,from)/from)/Math.log(to/from),Y=v=>12+(b-12)*Math.min(1,v/60),ds=Array.from({length:161},(_,i)=>from*(to/from)**(i/160));let o='';
  for(const d of w<500?[5,50,500,5000]:[5,10,25,50,100,250,500,1000,2500,5000])if(d<to*.97)o+=`<line x1="${X(d)}" x2="${X(d)}" y1="8" y2="${b}"/><text class="q" x="${X(d)}" y="${h-6}" text-anchor="middle">${d} m</text>`;
@@ -161,7 +163,7 @@ const press=(id,on)=>$(id).setAttribute('aria-pressed',on);
 function build(){
  $('guns').innerHTML=Object.entries(GUNS).map(([g,n])=>`<button id="gun-${g}">${n}</button>`).join('');
  $('places').innerHTML=Object.entries(PLACES).map(([g,n])=>`<button id="place-${g}">${n}</button>`).join('');
- $('groups').innerHTML=GROUPS.map(([t,ks])=>`<section><h2>${t}</h2>${t==='Distance'?'<p class="why">These are heard from far away, so letting go plays the gun from nearer and then from further off.</p>':''}${Object.entries(ks).map(([n,[l,why,step]])=>`<div class="k" id="k-${n}"><label for="s-${n}">${l}</label><button id="v-${n}" title="Back to normal"></button><input type="range" id="s-${n}" min="${KNOBS[n][0]}" max="${KNOBS[n][1]}" step="${step}">${why?`<span class="why">${why}</span>`:''}</div>`).join('')}</section>`).join('');
+ $('groups').innerHTML=GROUPS.map(([t,ks])=>`<section><h2>${t}</h2>${t==='Distance'?'<p class="why">These are heard from far away, so letting go plays the gun from nearer and then from further off.</p><button id="same">Use this drop-off for all four guns</button>':''}${Object.entries(ks).map(([n,[l,why,step]])=>`<div class="k" id="k-${n}"><label for="s-${n}">${l}</label><button id="v-${n}" title="Back to normal"></button><input type="range" id="s-${n}" min="${KNOBS[n][0]}" max="${KNOBS[n][1]}" step="${step}">${why?`<span class="why">${why}</span>`:''}</div>`).join('')}</section>`).join('');
  $('dist').min=0;$('dist').max=STEPS.length-1;$('dist').step=1;
  for(const g in GUNS)$('gun-'+g).onclick=()=>{S.gun=g;paint();one(0)};
  for(const p in PLACES)$('place-'+p).onclick=()=>{S.place=p;paint();one(0)};
@@ -175,7 +177,8 @@ function build(){
  $('four').onclick=()=>row(Object.keys(GUNS).map(g=>[g,S.dist]),said);
  for(const s of'AB')$('slot'+s).onclick=()=>{S.at[S.gun]=s;paint();one(0)};
  $('copyslot').onclick=()=>{const o=S.at[S.gun]==='A'?'B':'A';remember(JSON.stringify(S.set[S.gun][o]),o);S.set[S.gun][o]={...cur()};paint();$('now').textContent='Version '+o+' is now the same as this one.'};
- $('undo').onclick=()=>{const u=undo.pop();if(!u)return;S.gun=u.gun;S.at[u.gun]=u.slot;S.set[u.gun][u.slot]=JSON.parse(u.was);world(cur().world);paint();one(0)};
+ $('same').onclick=()=>{const{drop,fade,air}=cur(),me=S.gun;let first=true;for(const g in GUNS){S.gun=g;remember(JSON.stringify(cur()));undo.at(-1).back=first?me:'';first=false;Object.assign(cur(),{drop,fade,air})}S.gun=me;paint();$('now').textContent='All four guns now drop off like this one. How far each carries is unchanged.'};
+ $('undo').onclick=()=>{let u=undo.pop();if(!u)return;while(u.back===''){S.set[u.gun][u.slot]=JSON.parse(u.was);u=undo.pop()}S.gun=u.back||u.gun;S.at[u.gun]=u.slot;S.set[u.gun][u.slot]=JSON.parse(u.was);world(cur().world);paint();one(0)};
  $('copy').onclick=()=>copy(recipe());$('copyall').onclick=()=>copy(Object.keys(GUNS).map(g=>recipe(g)).join('\n'));
  $('load').onclick=()=>{const all=$('text').value.split('\n').filter(l=>l.trim()).map(read);if(!all.length||all.includes(null)){$('said').textContent='I could not read that. A line looks like: rifle_308 punch=6 weight=4';return}
   for(const{gun,o}of all){S.gun=gun;remember(JSON.stringify(cur()));S.set[gun][S.at[gun]]=o}world(cur().world);$('text').blur();paint();$('said').textContent='Loaded.';one(0)};
@@ -202,7 +205,7 @@ async function start(kept){
   worker.onerror=e=>fail(Error(e.message||'the simulator stopped'));
   worker.onmessage=e=>{const m=e.data;if(m.failed&&!m.id)return fail(Error(m.failed));
    if(m.setup){const d=JSON.parse(m.setup);KNOBS=d.knobs;STARTS=d.starts;CARRY=d.carry;let saved=kept;if(!saved?.set)try{saved=JSON.parse(localStorage.getItem('gunchamber-workbench'))}catch{}
-    restore(saved);build();$('main').hidden=false;$('fire').disabled=false;paint();refresh(false);window.claude?.hot?.snapshot?.(()=>S);return}
+    restore(saved);build();$('main').hidden=false;$('fire').disabled=false;paint();refresh(false);window.claude?.hot?.snapshot?.(kept);return}
    if(m.curves){curves=m.curves;chart();return}
    waiting.get(m.id)?.(m);waiting.delete(m.id)}
  }catch(e){fail(e)}}

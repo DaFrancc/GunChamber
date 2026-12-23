@@ -57,7 +57,7 @@ EMSCRIPTEN_KEEPALIVE int gc_render(const char* recipe, const char* place, double
 EMSCRIPTEN_KEEPALIVE double gc_faded(const char* recipe, double metres) {
     std::string gun;
     Direction d;
-    return read_recipe(recipe, gun, d) ? faded(metres, carry_of(gun, d), d.drop) : -1;
+    return read_recipe(recipe, gun, d) ? faded(metres, carry_of(gun, d), d) : -1;
 }
 EMSCRIPTEN_KEEPALIVE const float* gc_sound() { return sound.data(); }
 EMSCRIPTEN_KEEPALIVE double gc_fact(int which) { return which >= 0 && which < 3 ? facts[which] : 0; }

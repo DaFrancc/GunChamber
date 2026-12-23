@@ -2015,7 +2015,7 @@ struct Direction {
     double powder = 1, barrel = 1, size = 1;                              // the gun: these change the simulation itself
     double punch = 0, weight = 0, fire = 0, length = 0, bright = 0, dirt = 0, film = 1, spread = 0;  // the shot
     double echo = 0, ring = 4;                                            // the place's answer
-    double loud = 0, carry = 0, drop = 18, world = 1, air = 1.5;          // how it changes with distance
+    double loud = 0, carry = 0, drop = 6, fade = 8, world = 1, air = 1.5; // how it changes with distance
 };
 struct Knob { const char* name; double Direction::*at; double low, high, normal; };
 const std::vector<Knob> kKnobs = {
@@ -2034,7 +2034,8 @@ const std::vector<Knob> kKnobs = {
     {"barrel", &Direction::barrel, 0.3, 1.8, 1},   // times the normal length
     {"loud",   &Direction::loud,   -12, 6, 0},     // dB
     {"carry",  &Direction::carry,  100, 3000, 0},  // metres at which it is gone; 0 = the gun's own (kCarry)
-    {"drop",   &Direction::drop,   0, 36, 18},     // dB lost in the first 50 m
+    {"drop",   &Direction::drop,   0, 30, 6},      // dB lost in the first 50 m
+    {"fade",   &Direction::fade,   0, 30, 8},      // dB lost from there to the end of its range, before it fades out
     {"world",  &Direction::world,  0.25, 4, 1},    // stretches every distance beyond 50 m, for a bigger or smaller map
     {"air",    &Direction::air,    0, 10, 1.5},    // how much treble the air takes: 1 is what really happens
 };
@@ -2049,15 +2050,15 @@ double carry_of(const std::string& gun, const Direction& d) {
     return (d.carry > 0 ? d.carry : own == kCarry.end() ? 600 : own->second) * d.world;
 }
 
-// How many dB quieter a shot is at `metres`, in three stages. Up to 50 m it drops fast, so being close is frightening. Then
-// it falls slowly and its character changes instead. In the last 45% of its range it fades out, and at `carry` it is gone.
-double faded(double metres, double carry, double drop) {
+// How many dB quieter a shot is at `metres`, in three stages. Up to 50 m it drops fastest, but gently: more than this and
+// a gun across the street already sounds weak. Then it falls slowly and its character changes instead. In the last 40% of its range it fades out, and at `carry` it is gone.
+double faded(double metres, double carry, const Direction& d) {
     if (metres >= carry) return INFINITY;
     const double close = std::min(50.0, carry / 4);
     const double near = std::clamp(std::log(metres / 2.4) / std::log(close / 2.4), 0.0, 1.0);
     const double middle = std::max(0.0, std::log(metres / close) / std::log(carry / close));
-    const double end = std::max(0.0, (metres / carry - 0.55) / 0.45);
-    return drop * near + 13 * middle - 40 * std::log10(std::cos(kPi / 2 * end));
+    const double end = std::max(0.0, (metres / carry - 0.6) / 0.4);
+    return d.drop * near + d.fade * middle - 30 * std::log10(std::cos(kPi / 2 * end));
 }
 
 // Reads "rifle_308 punch=6 weight=4". Whatever is not named stays normal.
@@ -2103,7 +2104,7 @@ public:
             own_level += 13 * std::log10(blast / normal_[g.name]);
         }
         trim_start(mix);
-        record_directed(mix, d, facts.blast, from, own_level - faded(from, carry_of(g.name, d), d.drop));
+        record_directed(mix, d, facts.blast, from, own_level - faded(from, carry_of(g.name, d), d));
         trim_end(mix);
         return mix;
     }
@@ -2249,7 +2250,11 @@ private:
         }
         // Bigger blasts are louder, by less than in reality. The middle of the sound sets the level: bass has energy, not loudness.
         const double level = -16 + 7 * std::log10(blast / kReferenceBlast) + d.loud + own_level;
-        round_off_peaks(mix, std::pow(10, level / 20) / std::max(1e-9, heard_level(mix, 0.005, 0.405)));
+        // Far away much of the sound is echo that comes after the first 0.4 s. Count it there, or a gun could get louder with
+        // distance.
+        const double first = std::max(1e-9, heard_level(mix, 0.005, 0.405)), whole = heard_level(mix, 0.005, 2.005) * std::sqrt(5.0);
+        const double late = std::clamp(std::log(metres / 5) / std::log(20.0), 0.0, 1.0) * 20 * std::log10(std::max(1.0, whole / first));
+        round_off_peaks(mix, std::pow(10, (level - late) / 20) / first);
     }
 };
 
