@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     const Vec muzzle{0, 0, 1.5}, ear = kPositions[0].ear;
     auto place = [&](const std::string& name) { Rng rng(1234); Scene s = scenery(name, muzzle, ear, true, 0, rng); s.move(muzzle, ear); return s.response(); };
     auto character = [](const std::string& name) -> const Character& { for (auto& n : kCharacters) if (n.gun == name) return n.c; throw std::runtime_error(name); };
-    const Response field = place("field");
+    const LiveStage stage;
     // A place is the echo's answer to one click: [long left, long right, short left, short right].
     for (std::string name : {"field", "forest", "valley", "urban", "indoor"}) {
         const Response r = place(name);
@@ -47,12 +47,10 @@ int main(int argc, char** argv) {
         for (auto& s : sides) all.insert(all.end(), s.begin(), s.begin() + end);
         write_floats(dir / ("place_" + name + ".wav"), all);
     }
-    const LiveGun standard(kGuns[0], character(kGuns[0].name), 1);
     const Biquad b = Biquad::make(false, kGameRecorder.low_pass, kRate);
-    printf("LIVE={\"finish\": %.9g, \"loudness\": %.9g, \"b0\": %.9g, \"b1\": %.9g, \"b2\": %.9g, \"a1\": %.9g, \"a2\": %.9g}\nSEND={", standard.finish, standard.loudness, b.b0, b.b1, b.b2, b.a1, b.a2);
+    printf("LIVE={\"finish\": %.9g, \"loudness\": %.9g, \"b0\": %.9g, \"b1\": %.9g, \"b2\": %.9g, \"a1\": %.9g, \"a2\": %.9g}\nSEND={", kLiveFinish, kLiveLoudness, b.b0, b.b1, b.b2, b.a1, b.a2);
     for (auto& g : kGuns) {
-        LiveGun gun(g, character(g.name), 1);
-        tune_echo(gun, field, standard.finish, standard.loudness);
+        const LiveGun gun = prepare(g, character(g.name), 1, stage);
         std::vector<float> all;
         for (auto* v : {&gun.steady, &gun.press, &gun.volume}) all.insert(all.end(), v->begin(), v->end());
         for (auto& v : gun.rough) all.insert(all.end(), v.begin(), v.end());

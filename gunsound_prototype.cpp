@@ -26,6 +26,7 @@
 #include <functional>
 #include <fstream>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -206,13 +207,16 @@ struct Flow {
 
 // The grid is even up to just past the 1 m probe, then stretches, so the far end is cheap and too distant to echo back.
 // Every loop is free of branches so the compiler can work on several cells at once.
-Flow blast_flow(const Gun& g, double A, const Exit& ex, double dx, double duration) {
+// `quick` doubles the cell size at 4 ms and again at 8 ms. By then the shock is long gone and only slow flow is left, so
+// the sound barely changes, at a fifth of the time.
+Flow blast_flow(const Gun& g, double A, const Exit& ex, double dx, double duration, bool quick = false) {
     const double tube = g.travel + g.chamber / A * 0.35;  // chamber is wider than the bore, so shorter than V/A
-    const int nb = std::lround(tube / dx), even = nb + int(1.2 / dx);
+    int nb = quick ? 4 * std::lround(tube / dx / 4) : std::lround(tube / dx);  // cells that merge have to end at the muzzle
+    const int even = nb + int(1.2 / dx);
     std::vector<double> edge{-nb * dx};
     for (int i = 1; i <= even; ++i) edge.push_back((i - nb) * dx);
-    for (double step = dx; edge.back() < 3.3;) edge.push_back(edge.back() + (step *= 1.04));
-    const int n = int(edge.size()) - 1;
+    for (double step = dx; edge.back() < 3.3 || (quick && edge.size() % 4 != 1);) edge.push_back(edge.back() + (step *= 1.04));
+    int n = int(edge.size()) - 1;
     const double r0 = std::sqrt(A / (4 * kPi));
     // Cell i is stored at i + 1; the cells at both ends are ghosts: a closed breech and open air.
     using Cell = float;
@@ -231,7 +235,7 @@ Flow blast_flow(const Gun& g, double A, const Exit& ex, double dx, double durati
     }
     Flow out;
     const int samples = int(duration * kHiRate);
-    const int probe = nb + int(1.0 / dx) + 1;
+    int probe = nb + int(1.0 / dx) + 1;
     out.pressure_1m.reserve(samples + 1); out.muzzle.reserve(samples + 1);
     double t = 0, integral = 0, window_start = 0;
     int live = std::min(n, nb + 16);  // cells past this are still untouched air
@@ -241,7 +245,18 @@ Flow blast_flow(const Gun& g, double A, const Exit& ex, double dx, double durati
             d[i] = a * b <= 0 ? Cell(0) : Cell(0.5) * least;
         }
     };
+    auto merge = [&] {  // every two cells into one, keeping mass, momentum and energy
+        for (int i = 1; i <= n / 2; ++i) {
+            const int a = 2 * i - 1, b = 2 * i;
+            const Cell va = 1 / ivol[a], vb = 1 / ivol[b], all = 1 / (va + vb);
+            for (V* v : {&q, &mo, &e, &G}) (*v)[i] = ((*v)[a] * va + (*v)[b] * vb) * all;
+            ivol[i] = all; idx[i] = 1 / (1 / idx[a] + 1 / idx[b]); face[i] = face[2 * i];
+        }
+        n /= 2; nb /= 2; dx *= 2; probe = (probe + 1) / 2; live = std::min(n, live / 2 + 8);
+    };
+    int merges = quick ? 0 : 2;
     while (int(out.pressure_1m.size()) < samples) {
+        if (merges < 2 && t > (merges + 1) * 0.004) { merge(); ++merges; }
         const int m = live;
         Cell fastest = 0;
         {
@@ -1102,14 +1117,14 @@ Signal join(const Signal& blast, size_t onset, const Signal& noise, double stret
     return out;
 }
 
-Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed) {
+Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed, bool quick = false) {
     Rng rng(seed * 7919 + uint32_t(std::hash<std::string>{}(g.name)));
     const double burn = nominal_burn * (seed == 1 ? 1 : 1 + 0.015 * gaussian(rng));
     Gun loaded = g;
     if (seed != 1) loaded.charge *= 1 + 0.01 * gaussian(rng);
     Shot s;
     s.exit = interior(loaded, A, burn);
-    const Flow flow = blast_flow(g, A, s.exit, 0.002, 0.030);
+    const Flow flow = blast_flow(g, A, s.exit, 0.002, 0.030, quick);
     s.blast = decimate(flow.pressure_1m);
     s.jet = decimate(jet_noise(flow, A, rng));
     s.action = action_sound(g, rng);
@@ -1244,28 +1259,231 @@ void export_parts(const Gun& g, const std::vector<Shot>& shots, int variants, co
 // For playing guns inside a game. Everything slow happens once when a gun or a place loads. After that the audio thread
 // asks for one block at a time, and nothing here allocates, locks or waits.
 constexpr int kBlock = 512;
+// The recorder's final settings, the same for every gun: what it arrives at for the .308 in an open field.
+constexpr float kLiveFinish = 6.78540945f, kLiveLoudness = 0.66419214f;
+
+// The echo of one place, shared by every gun. The first 0.17 s runs in short pieces so it answers at once; the rest runs
+// in long pieces, which is far cheaper, with the work of each spread over eight blocks. It has two inputs: one rings as
+// long as the place does, the other dies away sooner, for smaller guns.
+class LiveEcho {
+public:
+    static constexpr double kShortEcho = 2.6;  // seconds to fall 60 dB, on top of the place's own fading
+    LiveEcho() : head_(kBlock, 16), tail_(8 * kBlock, 1) {}
+    // Turns a traced place into spectra. Runs on a background thread, into a LiveEcho that is not playing yet.
+    void build(const Response& r) {
+        const size_t n = r.trains[0][0].size();
+        for (auto& take : ir_) for (auto& ear : take) ear.assign(n, 0.f);
+        const float trunk = std::exp(-2 * kPi * 450 / kRate), branch = std::exp(-2 * kPi * 1800 / kRate);
+        const Biquad soft = Biquad::make(false, 1800, kRate);
+        const float b0 = soft.b0, b1 = soft.b1, b2 = soft.b2, a1 = soft.a1, a2 = soft.a2;
+        for (int take = 0; take < 2; ++take) {
+            const auto &w = r.trains[take], &x = r.trains[take + 2];
+            float lt[4]{}, lb[4]{}, z1[2]{}, z2[2]{};
+            float *left = ir_[take][0].data(), *right = ir_[take][1].data();
+            for (size_t i = 0; i < n; ++i) {
+                float sum[4];
+#pragma omp simd
+                for (int c = 0; c < 4; ++c) {
+                    const float t = w[Trunk][i][c] + x[Trunk][i][c], b = w[Branch][i][c] + x[Branch][i][c];
+                    lt[c] = trunk * lt[c] + (1 - trunk) * t + 1e-20f; lb[c] = branch * lb[c] + (1 - branch) * b + 1e-20f;
+                    sum[c] = w[Wall][i][c] + x[Wall][i][c] + t - lt[c] + b - lb[c];
+                }
+                for (int e = 0; e < 2; ++e) { const float in = sum[2 + e], out = b0 * in + z1[e]; z1[e] = b1 * in - a1 * out + z2[e]; z2[e] = b2 * in - a2 * out; sum[e] += out; }
+                left[i] = sum[0]; right[i] = sum[1];
+            }
+        }
+        // Later echoes are lifted a little, as in the finished sounds, and the second input dies away sooner.
+        for (int in = 0; in < 2; ++in) {
+            const float step = in ? std::exp(-6.9 / (kShortEcho * kRate)) : 1, lift = std::pow(10, (in ? 3 : 7) / 20.0);
+            const int from = int(0.02 * kRate), rise = int(0.04 * kRate);
+            for (auto& ear : ir_[in]) {
+                float fall = 1;
+                for (size_t i = 0; i < n; ++i) {
+                    const float x = ear[i] * fall * (1 + (lift - 1) * std::clamp((int(i) - from) / float(rise), 0.f, 1.f));
+                    ear[i] = std::fabs(x) < 1e-15f ? 0.f : x;  // silent, but such small numbers slow the processor down a lot
+                    fall *= step;
+                }
+            }
+        }
+        head_.load(ir_, 0, 16, false);
+        const int parts = int((n - 16 * kBlock + 8 * kBlock - 1) / (8 * kBlock));
+        tail_.load(ir_, 16 * kBlock, parts, true);
+        std::fill(in_[0].begin(), in_[0].end(), 0.f); std::fill(in_[1].begin(), in_[1].end(), 0.f);
+        step_ = 0;
+    }
+    // Forgets what is still ringing.
+    void clear() { head_.clear(); tail_.clear(); for (auto& v : in_) std::fill(v.begin(), v.end(), 0.f); step_ = 0; }
+    void play(const float* a, const float* b, float* left, float* right) {
+        head_.push(a, b); head_.sum(0, head_.parts); head_.finish();
+        const float *l = head_.out[0].data() + kBlock, *r = head_.out[1].data() + kBlock;
+        const float *tl = tail_.ready[0].data() + step_ * kBlock, *tr = tail_.ready[1].data() + step_ * kBlock;
+        for (int i = 0; i < kBlock; ++i) { left[i] = l[i] + tl[i]; right[i] = r[i] + tr[i]; }
+        // One eighth of the long pieces' work.
+        if (step_ == 0) tail_.push(in_[0].data(), in_[1].data());
+        else if (step_ < 7) tail_.sum((step_ - 1) * tail_.parts / 6, step_ * tail_.parts / 6);
+        else {
+            tail_.finish();
+            for (int e = 0; e < 2; ++e) std::copy(tail_.out[e].begin() + 8 * kBlock, tail_.out[e].end(), tail_.ready[e].begin());
+        }
+        std::copy(a, a + kBlock, (step_ ? in_[0] : next_[0]).begin() + step_ * kBlock * (step_ ? 1 : 0));
+        std::copy(b, b + kBlock, (step_ ? in_[1] : next_[1]).begin() + step_ * kBlock * (step_ ? 1 : 0));
+        if (step_ == 0) for (int e = 0; e < 2; ++e) std::copy(next_[e].begin(), next_[e].end(), in_[e].begin());
+        step_ = (step_ + 1) % 8;
+    }
+    size_t bytes() const { return head_.bytes() + tail_.bytes(); }
+
+private:
+    // Convolution in equal pieces of `size` samples (overlap-save). Both takes share a transform, and so do both ears.
+    struct Pieces {
+        Pieces(int size, int reserve) : size(size), bins(size + 1), fft(2 * size), re(2 * size), im(2 * size), parts(reserve) {
+            for (auto& o : out) o.assign(2 * size, 0.f);
+            for (auto& o : ready) o.assign(size, 0.f);
+            for (auto& o : old) o.assign(size, 0.f);
+            for (auto& o : acc) o.assign(bins, 0.f);
+        }
+        void load(const std::array<std::array<std::vector<float>, 2>, 2>& ir, size_t from, int count, bool blend) {
+            parts = count; at = 0;
+            for (auto& v : room) v.assign(size_t(parts) * bins, 0.f);
+            for (auto& v : past) v.assign(size_t(parts) * bins, 0.f);
+            clear();
+            // Air takes more treble the longer a sound has travelled.
+            std::vector<float> loss(bins), g0(bins), g1(bins);
+            for (int k = 0; k < bins; ++k) { const float khz = k * kRate / (2 * size) / 1000; loss[k] = -(0.004f * khz + 0.00115f * khz * khz) * 0.1151293f; }
+            auto air = [&](std::vector<float>& g, double sample) {
+                const float metres = sample / kRate * kSound;
+                for (int k = 0; k < bins; ++k) { const float e = loss[k] * metres; g[k] = fast_exp(e > -30.f ? e : -30.f) / (2 * size); }
+            };
+            for (int p = 0; p < parts; ++p) {
+                const size_t start = from + size_t(p) * size;
+                if (blend) { air(g0, start); air(g1, start + size); } else air(g0, start + size / 2);
+                for (int take = 0; take < 2; ++take)
+                    for (int half = 0; half < (blend ? 2 : 1); ++half) {  // long pieces fade from the air at their start to the air at their end
+                        std::fill(re.begin(), re.end(), 0.f); std::fill(im.begin(), im.end(), 0.f);
+                        const int n = int(std::min<size_t>(size, ir[take][0].size() - std::min(start, ir[take][0].size())));
+                        for (int i = 0; i < n; ++i) {
+                            const float u = !blend ? 1.f : half ? float(i) / size : 1 - float(i) / size;
+                            re[i] = u * ir[take][0][start + i]; im[i] = u * ir[take][1][start + i];
+                        }
+                        fft(re, im);
+                        float *lr = room[4 * take].data() + size_t(p) * bins, *li = room[4 * take + 1].data() + size_t(p) * bins, *rr = room[4 * take + 2].data() + size_t(p) * bins, *ri = room[4 * take + 3].data() + size_t(p) * bins;
+                        const float* g = half ? g1.data() : g0.data();
+                        for (int k = 0; k < bins; ++k) {
+                            const int m = k ? 2 * size - k : 0;
+                            lr[k] += g[k] * 0.5f * (re[k] + re[m]); li[k] += g[k] * 0.5f * (im[k] - im[m]);
+                            rr[k] += g[k] * 0.5f * (im[k] + im[m]); ri[k] += g[k] * 0.5f * (re[m] - re[k]);
+                        }
+                    }
+            }
+            // Numbers this small are silent, but slow the processor down a lot.
+            for (auto& v : room) for (float& x : v) x = std::fabs(x) < 1e-12f ? 0.f : x;
+        }
+        void clear() {
+            at = 0;
+            for (auto& v : past) std::fill(v.begin(), v.end(), 0.f);
+            for (auto* v : {&out, &ready, &old}) for (auto& o : *v) std::fill(o.begin(), o.end(), 0.f);
+            for (auto& o : acc) std::fill(o.begin(), o.end(), 0.f);
+        }
+        void push(const float* a, const float* b) {
+            std::copy(old[0].begin(), old[0].end(), re.begin()); std::copy(old[1].begin(), old[1].end(), im.begin());
+            std::copy(a, a + size, re.begin() + size); std::copy(b, b + size, im.begin() + size);
+            std::copy(a, a + size, old[0].begin()); std::copy(b, b + size, old[1].begin());
+            fft(re, im);
+            at = (at + parts - 1) % parts;
+            float *ar = past[0].data() + size_t(at) * bins, *ai = past[1].data() + size_t(at) * bins, *br = past[2].data() + size_t(at) * bins, *bi = past[3].data() + size_t(at) * bins;
+            for (int k = 0; k < bins; ++k) {
+                const int m = k ? 2 * size - k : 0;
+                ar[k] = 0.5f * (re[k] + re[m]); ai[k] = 0.5f * (im[k] - im[m]); br[k] = 0.5f * (im[k] + im[m]); bi[k] = 0.5f * (re[m] - re[k]);
+            }
+            for (auto& o : acc) std::fill(o.begin(), o.end(), 0.f);
+        }
+        void sum(int first, int last) {
+            for (int p = first; p < last; ++p) {
+                const size_t h = size_t(p) * bins, x = size_t((at + p) % parts) * bins;
+                for (int take = 0; take < 2; ++take) {
+                    const float *__restrict xr = past[2 * take].data() + x, *__restrict xi = past[2 * take + 1].data() + x;
+                    const float *__restrict lr = room[4 * take].data() + h, *__restrict li = room[4 * take + 1].data() + h, *__restrict rr = room[4 * take + 2].data() + h, *__restrict ri = room[4 * take + 3].data() + h;
+                    float *__restrict a = acc[0].data(), *__restrict b = acc[1].data(), *__restrict c = acc[2].data(), *__restrict d = acc[3].data();
+#pragma omp simd
+                    for (int k = 0; k < bins; ++k) {
+                        a[k] += xr[k] * lr[k] - xi[k] * li[k]; b[k] += xr[k] * li[k] + xi[k] * lr[k];
+                        c[k] += xr[k] * rr[k] - xi[k] * ri[k]; d[k] += xr[k] * ri[k] + xi[k] * rr[k];
+                    }
+                }
+            }
+        }
+        void finish() {
+            for (int k = 0; k < bins; ++k) {
+                out[0][k] = acc[0][k] - acc[3][k]; out[1][k] = acc[1][k] + acc[2][k];
+                if (k && k < size) { out[0][2 * size - k] = acc[0][k] + acc[3][k]; out[1][2 * size - k] = acc[2][k] - acc[1][k]; }
+            }
+            fft(out[1], out[0]);
+        }
+        size_t bytes() const { return (room[0].size() * 8 + past[0].size() * 4) * 4; }
+        int size, bins;
+        Fft fft;
+        std::vector<float> re, im;
+        std::array<std::vector<float>, 8> room;  // [take: left re, left im, right re, right im]
+        std::array<std::vector<float>, 4> past, acc;
+        std::array<std::vector<float>, 2> out, ready, old;
+        int parts, at = 0;
+    };
+    std::array<std::array<std::vector<float>, 2>, 2> ir_;  // [take][ear]
+    Pieces head_, tail_;
+    std::array<std::vector<float>, 2> in_{std::vector<float>(8 * kBlock), std::vector<float>(8 * kBlock)}, next_{std::vector<float>(kBlock), std::vector<float>(kBlock)};
+    int step_ = 0;
+};
+
+// Where every gun is prepared: an open field, heard close to the gun. Made once and shared, also between threads.
+class LiveStage {
+public:
+    double direct = length(kPositions[0].ear - kMuzzle) / kSound;
+    LiveEcho echo;
+    LiveStage() {
+        Scene scene = field(0);
+        scene.move(kMuzzle, kPositions[0].ear);
+        echo.build(scene.response());
+    }
+    // The field around a gun with this much muzzle brake, which decides how much goes sideways.
+    const Impulses& around(double brake) const {
+        const std::lock_guard lock(making_);
+        auto& made = fields_[brake];
+        if (!made) {
+            Scene scene = field(brake);
+            Response heard = scene.take();
+            // Only the first second is ever looked at. The rest makes room for the fade at the end.
+            for (auto& take : heard.trains) for (auto& size : take) size.resize(size_t(1.6 * kRate));
+            made = std::make_unique<Impulses>(impulses(heard));
+        }
+        return *made;
+    }
+
+private:
+    static constexpr Vec kMuzzle{0, 0, 1.5};
+    static Scene field(double brake) { Rng rng(1234); return scenery("field", kMuzzle, kPositions[0].ear, true, brake, rng); }
+    mutable std::mutex making_;
+    mutable std::map<double, std::unique_ptr<Impulses>> fields_;
+};
 
 // A gun ready to fire: what every shot shares, and a few examples of what differs between shots.
 struct LiveGun {
     static constexpr int kRough = 8;
     std::vector<float> steady, press, volume;  // the shared sound, and the recorder's treatment of it over time
     std::array<std::vector<float>, kRough> rough;
-    float send = 1;  // into the echo
-    bool rings;      // into the long echo of the big guns, or the short one
+    float send = 1;      // into the echo
+    bool rings = false;  // into the long echo of the big guns, or the short one
 
-    LiveGun(const Gun& g, const Character& c, uint32_t seed) {
+    LiveGun() = default;
+    LiveGun(const Gun& g, const Character& c, uint32_t seed, const LiveStage& stage) {
         rings = c.tail_seconds == 0;
         const double A = kPi / 4 * g.bore * g.bore * 0.98;
-        const Shot shot = fire(g, A, solve_burn(g, A), seed);
+        const Shot shot = fire(g, A, solve_burn(g, A), seed, true);
         const size_t onset = onset_of(shot.blast);
         Rng rng(seed * 104729 + 11);
         Shot ready = shot;
         add_character(ready.takes, ready.jets, c, rng);
         // Finish a whole shot in an open field, and keep what the recorder did.
-        const Vec muzzle{0, 0, 1.5}, ear = kPositions[0].ear;
-        Rng place_rng(1234);
-        Impulses scene = impulses(environment("field", muzzle, ear, true, g.brake, place_rng));
-        const double direct = length(ear - muzzle) / kSound;
+        Impulses scene = stage.around(g.brake);
+        const double direct = stage.direct;
         shape_tail(scene, direct, c.tail_db, c.tail_seconds);
         double near = 0, lag = 0;
         for (size_t i = 0; i < size_t((direct + 0.001) * kRate); ++i) { near += scene[0][0][i]; lag += i * scene[0][0][i]; }
@@ -1297,7 +1515,6 @@ struct LiveGun {
             volume[i] = float(chain.level * chain.punch[i + size_t(lag)] * chain.loudness);
         }
         for (int k = 0; k < kRough; ++k) rough[k].assign(shots[k].begin(), shots[k].begin() + n);
-        finish = float(chain.finish); loudness = float(chain.level * chain.loudness);
         // End where nothing is left to hear, with a short fade.
         size_t end = n;
         auto left = [&](size_t i) { float most = std::fabs(steady[i]); for (auto& v : rough) most = std::max(most, std::fabs(v[i])); return most * press[i]; };
@@ -1307,9 +1524,38 @@ struct LiveGun {
         for (auto* v : {&steady, &press, &volume}) v->resize(end);
         for (auto& v : rough) v.resize(end);
     }
-    double tail_level;       // what the echo should reach, for setting `send`
-    float finish, loudness;  // the recorder's fixed settings
+    double tail_level = 0;  // what the echo should reach, for setting `send`
     size_t bytes() const { return steady.size() * 4 * (3 + kRough); }
+
+    // A prepared gun as a file, so a game never has to simulate it. Little-endian, like every PC and console now.
+    bool save(const std::filesystem::path& path) const {
+        std::ofstream out(path, std::ios::binary);
+        const Header h{kMagic, uint32_t(steady.size()), send, uint32_t(rings)};
+        out.write(reinterpret_cast<const char*>(&h), sizeof h);
+        auto put = [&](const std::vector<float>& v) { out.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * 4)); };
+        for (auto* v : {&steady, &press, &volume}) put(*v);
+        for (auto& v : rough) put(v);
+        return bool(out.flush());
+    }
+    // Nothing if the file is missing, damaged or from another version.
+    static std::optional<LiveGun> load(const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        Header h{};
+        std::error_code bad;
+        const auto size = std::filesystem::file_size(path, bad);
+        if (bad || !in.read(reinterpret_cast<char*>(&h), sizeof h) || h.magic != kMagic || h.length == 0 || h.length % kBlock) return std::nullopt;
+        if (size != sizeof h + uint64_t(h.length) * 4 * (3 + kRough)) return std::nullopt;
+        LiveGun gun;
+        gun.send = h.send; gun.rings = h.rings != 0;
+        auto get = [&](std::vector<float>& v) { v.resize(h.length); in.read(reinterpret_cast<char*>(v.data()), std::streamsize(h.length) * 4); };
+        for (auto* v : {&gun.steady, &gun.press, &gun.volume}) get(*v);
+        for (auto& v : gun.rough) get(v);
+        return in ? std::optional(std::move(gun)) : std::nullopt;
+    }
+
+private:
+    struct Header { uint32_t magic, length; float send; uint32_t rings; };
+    static constexpr uint32_t kMagic = 0x314e4c47;  // "GLN1"
 };
 
 // The recorder's treble loss as a short sum instead of feedback, so many samples can be worked out at once. What it leaves
@@ -1393,182 +1639,23 @@ private:
     LiveSoften soften_;
 };
 
-// The echo of one place, shared by every gun. The first 0.17 s runs in short pieces so it answers at once; the rest runs
-// in long pieces, which is far cheaper, with the work of each spread over eight blocks. It has two inputs: one rings as
-// long as the place does, the other dies away sooner, for smaller guns.
-class LiveEcho {
-public:
-    static constexpr double kShortEcho = 2.6;  // seconds to fall 60 dB, on top of the place's own fading
-    LiveEcho() : head_(kBlock, 16), tail_(8 * kBlock, 1) {}
-    // Turns a traced place into spectra. Runs on a background thread, into a LiveEcho that is not playing yet.
-    void build(const Response& r) {
-        const size_t n = r.trains[0][0].size();
-        for (auto& take : ir_) for (auto& ear : take) ear.assign(n, 0.f);
-        const float trunk = std::exp(-2 * kPi * 450 / kRate), branch = std::exp(-2 * kPi * 1800 / kRate);
-        const Biquad soft = Biquad::make(false, 1800, kRate);
-        const float b0 = soft.b0, b1 = soft.b1, b2 = soft.b2, a1 = soft.a1, a2 = soft.a2;
-        for (int take = 0; take < 2; ++take) {
-            const auto &w = r.trains[take], &x = r.trains[take + 2];
-            float lt[4]{}, lb[4]{}, z1[2]{}, z2[2]{};
-            float *left = ir_[take][0].data(), *right = ir_[take][1].data();
-            for (size_t i = 0; i < n; ++i) {
-                float sum[4];
-#pragma omp simd
-                for (int c = 0; c < 4; ++c) {
-                    const float t = w[Trunk][i][c] + x[Trunk][i][c], b = w[Branch][i][c] + x[Branch][i][c];
-                    lt[c] = trunk * lt[c] + (1 - trunk) * t + 1e-20f; lb[c] = branch * lb[c] + (1 - branch) * b + 1e-20f;
-                    sum[c] = w[Wall][i][c] + x[Wall][i][c] + t - lt[c] + b - lb[c];
-                }
-                for (int e = 0; e < 2; ++e) { const float in = sum[2 + e], out = b0 * in + z1[e]; z1[e] = b1 * in - a1 * out + z2[e]; z2[e] = b2 * in - a2 * out; sum[e] += out; }
-                left[i] = sum[0]; right[i] = sum[1];
-            }
-        }
-        // Later echoes are lifted a little, as in the finished sounds, and the second input dies away sooner.
-        for (int in = 0; in < 2; ++in) {
-            const float step = in ? std::exp(-6.9 / (kShortEcho * kRate)) : 1, lift = std::pow(10, (in ? 3 : 7) / 20.0);
-            const int from = int(0.02 * kRate), rise = int(0.04 * kRate);
-            for (auto& ear : ir_[in]) {
-                float fall = 1;
-                for (size_t i = 0; i < n; ++i) {
-                    const float x = ear[i] * fall * (1 + (lift - 1) * std::clamp((int(i) - from) / float(rise), 0.f, 1.f));
-                    ear[i] = std::fabs(x) < 1e-15f ? 0.f : x;  // silent, but such small numbers slow the processor down a lot
-                    fall *= step;
-                }
-            }
-        }
-        head_.load(ir_, 0, 16, false);
-        const int parts = int((n - 16 * kBlock + 8 * kBlock - 1) / (8 * kBlock));
-        tail_.load(ir_, 16 * kBlock, parts, true);
-        std::fill(in_[0].begin(), in_[0].end(), 0.f); std::fill(in_[1].begin(), in_[1].end(), 0.f);
-        step_ = 0;
-    }
-    void play(const float* a, const float* b, float* left, float* right) {
-        head_.push(a, b); head_.sum(0, head_.parts); head_.finish();
-        const float *l = head_.out[0].data() + kBlock, *r = head_.out[1].data() + kBlock;
-        const float *tl = tail_.ready[0].data() + step_ * kBlock, *tr = tail_.ready[1].data() + step_ * kBlock;
-        for (int i = 0; i < kBlock; ++i) { left[i] = l[i] + tl[i]; right[i] = r[i] + tr[i]; }
-        // One eighth of the long pieces' work.
-        if (step_ == 0) tail_.push(in_[0].data(), in_[1].data());
-        else if (step_ < 7) tail_.sum((step_ - 1) * tail_.parts / 6, step_ * tail_.parts / 6);
-        else {
-            tail_.finish();
-            for (int e = 0; e < 2; ++e) std::copy(tail_.out[e].begin() + 8 * kBlock, tail_.out[e].end(), tail_.ready[e].begin());
-        }
-        std::copy(a, a + kBlock, (step_ ? in_[0] : next_[0]).begin() + step_ * kBlock * (step_ ? 1 : 0));
-        std::copy(b, b + kBlock, (step_ ? in_[1] : next_[1]).begin() + step_ * kBlock * (step_ ? 1 : 0));
-        if (step_ == 0) for (int e = 0; e < 2; ++e) std::copy(next_[e].begin(), next_[e].end(), in_[e].begin());
-        step_ = (step_ + 1) % 8;
-    }
-    size_t bytes() const { return head_.bytes() + tail_.bytes(); }
-
-private:
-    // Convolution in equal pieces of `size` samples (overlap-save). Both takes share a transform, and so do both ears.
-    struct Pieces {
-        Pieces(int size, int reserve) : size(size), bins(size + 1), fft(2 * size), re(2 * size), im(2 * size), parts(reserve) {
-            for (auto& o : out) o.assign(2 * size, 0.f);
-            for (auto& o : ready) o.assign(size, 0.f);
-            for (auto& o : old) o.assign(size, 0.f);
-            for (auto& o : acc) o.assign(bins, 0.f);
-        }
-        void load(const std::array<std::array<std::vector<float>, 2>, 2>& ir, size_t from, int count, bool blend) {
-            parts = count; at = 0;
-            for (auto& v : room) v.assign(size_t(parts) * bins, 0.f);
-            for (auto& v : past) v.assign(size_t(parts) * bins, 0.f);
-            for (auto* v : {&out, &ready, &old}) for (auto& o : *v) std::fill(o.begin(), o.end(), 0.f);
-            for (auto& o : acc) std::fill(o.begin(), o.end(), 0.f);
-            // Air takes more treble the longer a sound has travelled.
-            std::vector<float> loss(bins), g0(bins), g1(bins);
-            for (int k = 0; k < bins; ++k) { const float khz = k * kRate / (2 * size) / 1000; loss[k] = -(0.004f * khz + 0.00115f * khz * khz) * 0.1151293f; }
-            auto air = [&](std::vector<float>& g, double sample) {
-                const float metres = sample / kRate * kSound;
-                for (int k = 0; k < bins; ++k) { const float e = loss[k] * metres; g[k] = fast_exp(e > -30.f ? e : -30.f) / (2 * size); }
-            };
-            for (int p = 0; p < parts; ++p) {
-                const size_t start = from + size_t(p) * size;
-                if (blend) { air(g0, start); air(g1, start + size); } else air(g0, start + size / 2);
-                for (int take = 0; take < 2; ++take)
-                    for (int half = 0; half < (blend ? 2 : 1); ++half) {  // long pieces fade from the air at their start to the air at their end
-                        std::fill(re.begin(), re.end(), 0.f); std::fill(im.begin(), im.end(), 0.f);
-                        const int n = int(std::min<size_t>(size, ir[take][0].size() - std::min(start, ir[take][0].size())));
-                        for (int i = 0; i < n; ++i) {
-                            const float u = !blend ? 1.f : half ? float(i) / size : 1 - float(i) / size;
-                            re[i] = u * ir[take][0][start + i]; im[i] = u * ir[take][1][start + i];
-                        }
-                        fft(re, im);
-                        float *lr = room[4 * take].data() + size_t(p) * bins, *li = room[4 * take + 1].data() + size_t(p) * bins, *rr = room[4 * take + 2].data() + size_t(p) * bins, *ri = room[4 * take + 3].data() + size_t(p) * bins;
-                        const float* g = half ? g1.data() : g0.data();
-                        for (int k = 0; k < bins; ++k) {
-                            const int m = k ? 2 * size - k : 0;
-                            lr[k] += g[k] * 0.5f * (re[k] + re[m]); li[k] += g[k] * 0.5f * (im[k] - im[m]);
-                            rr[k] += g[k] * 0.5f * (im[k] + im[m]); ri[k] += g[k] * 0.5f * (re[m] - re[k]);
-                        }
-                    }
-            }
-            // Numbers this small are silent, but slow the processor down a lot.
-            for (auto& v : room) for (float& x : v) x = std::fabs(x) < 1e-12f ? 0.f : x;
-        }
-        void push(const float* a, const float* b) {
-            std::copy(old[0].begin(), old[0].end(), re.begin()); std::copy(old[1].begin(), old[1].end(), im.begin());
-            std::copy(a, a + size, re.begin() + size); std::copy(b, b + size, im.begin() + size);
-            std::copy(a, a + size, old[0].begin()); std::copy(b, b + size, old[1].begin());
-            fft(re, im);
-            at = (at + parts - 1) % parts;
-            float *ar = past[0].data() + size_t(at) * bins, *ai = past[1].data() + size_t(at) * bins, *br = past[2].data() + size_t(at) * bins, *bi = past[3].data() + size_t(at) * bins;
-            for (int k = 0; k < bins; ++k) {
-                const int m = k ? 2 * size - k : 0;
-                ar[k] = 0.5f * (re[k] + re[m]); ai[k] = 0.5f * (im[k] - im[m]); br[k] = 0.5f * (im[k] + im[m]); bi[k] = 0.5f * (re[m] - re[k]);
-            }
-            for (auto& o : acc) std::fill(o.begin(), o.end(), 0.f);
-        }
-        void sum(int first, int last) {
-            for (int p = first; p < last; ++p) {
-                const size_t h = size_t(p) * bins, x = size_t((at + p) % parts) * bins;
-                for (int take = 0; take < 2; ++take) {
-                    const float *__restrict xr = past[2 * take].data() + x, *__restrict xi = past[2 * take + 1].data() + x;
-                    const float *__restrict lr = room[4 * take].data() + h, *__restrict li = room[4 * take + 1].data() + h, *__restrict rr = room[4 * take + 2].data() + h, *__restrict ri = room[4 * take + 3].data() + h;
-                    float *__restrict a = acc[0].data(), *__restrict b = acc[1].data(), *__restrict c = acc[2].data(), *__restrict d = acc[3].data();
-#pragma omp simd
-                    for (int k = 0; k < bins; ++k) {
-                        a[k] += xr[k] * lr[k] - xi[k] * li[k]; b[k] += xr[k] * li[k] + xi[k] * lr[k];
-                        c[k] += xr[k] * rr[k] - xi[k] * ri[k]; d[k] += xr[k] * ri[k] + xi[k] * rr[k];
-                    }
-                }
-            }
-        }
-        void finish() {
-            for (int k = 0; k < bins; ++k) {
-                out[0][k] = acc[0][k] - acc[3][k]; out[1][k] = acc[1][k] + acc[2][k];
-                if (k && k < size) { out[0][2 * size - k] = acc[0][k] + acc[3][k]; out[1][2 * size - k] = acc[2][k] - acc[1][k]; }
-            }
-            fft(out[1], out[0]);
-        }
-        size_t bytes() const { return (room[0].size() * 8 + past[0].size() * 4) * 4; }
-        int size, bins;
-        Fft fft;
-        std::vector<float> re, im;
-        std::array<std::vector<float>, 8> room;  // [take: left re, left im, right re, right im]
-        std::array<std::vector<float>, 4> past, acc;
-        std::array<std::vector<float>, 2> out, ready, old;
-        int parts, at = 0;
-    };
-    std::array<std::array<std::vector<float>, 2>, 2> ir_;  // [take][ear]
-    Pieces head_, tail_;
-    std::array<std::vector<float>, 2> in_{std::vector<float>(8 * kBlock), std::vector<float>(8 * kBlock)}, next_{std::vector<float>(kBlock), std::vector<float>(kBlock)};
-    int step_ = 0;
-};
-
 // Every shot in flight, and the echo they share, through the same recorder treatment the finished files get.
 class LiveMixer {
 public:
-    LiveMixer(LiveEcho& echo, float finish, float loudness) : echo_(echo), finish_(finish), loudness_(loudness) {}
+    explicit LiveMixer(LiveEcho& echo) : echo_(echo) {}
     void fire(const LiveGun& gun, Rng& rng, int wait = 0) {
         for (auto& s : shots_) if (!s.playing()) { s.start(gun, rng, wait); return; }
     }
     void block(float* dry, float* left, float* right) {
-        alignas(64) std::array<float, kBlock> a{}, b{}, key{}, level;
+        alignas(64) std::array<float, kBlock> a{}, b{}, key{};
         std::fill(dry, dry + kBlock, 0.f);
         for (auto& s : shots_) if (s.playing()) s.mix(dry, a.data(), b.data(), key.data());
         echo_.play(a.data(), b.data(), left, right);
+        finish(left, right, key.data());
+    }
+    // The recorder's treatment of the echo. `key` is how loud the dry sound is, which holds the echo down.
+    void finish(float* left, float* right, const float* key) {
+        alignas(64) std::array<float, kBlock> level;
         static const float attack = std::exp(-1 / (0.0015 * kRate)), release = std::exp(-1 / (kGameRecorder.release * kRate));
         for (int e = 0; e < 2; ++e) {
             float* x = e ? right : left;
@@ -1582,10 +1669,10 @@ public:
             l = k * l + (1 - k) * in; level[i] = l;
         }
         level_ = l + 1e-20f;
-        const float per = 1 / float(kGameRecorder.threshold), slope = float(1 / kGameRecorder.ratio - 1), out = loudness_ * float(kPartLevel);
+        const float per = 1 / float(kGameRecorder.threshold), slope = float(1 / kGameRecorder.ratio - 1), out = kLiveLoudness * float(kPartLevel);
 #pragma omp simd
         for (int i = 0; i < kBlock; ++i) {
-            const float over = level[i] * per, gain = finish_ * fast_exp(slope * fast_log(over > 1.f ? over : 1.f));
+            const float over = level[i] * per, gain = kLiveFinish * fast_exp(slope * fast_log(over > 1.f ? over : 1.f));
             left[i] = fast_tanh(left[i] * gain) * out; right[i] = fast_tanh(right[i] * gain) * out;
         }
     }
@@ -1594,13 +1681,13 @@ public:
 private:
     LiveEcho& echo_;
     std::array<LiveShot, 256> shots_;
-    float finish_, loudness_, level_ = 0;
+    float level_ = 0;
     std::array<LiveSoften, 2> soften_;
 };
 
 // Plays rounds through the live path: [dry, left, right].
-std::array<Signal, 3> play_live(const LiveGun& gun, LiveEcho& echo, float finish, float loudness, int rounds, double interval, double seconds, uint32_t seed) {
-    auto mixer = std::make_unique<LiveMixer>(echo, finish, loudness);
+std::array<Signal, 3> play_live(const LiveGun& gun, LiveEcho& echo, int rounds, double interval, double seconds, uint32_t seed) {
+    auto mixer = std::make_unique<LiveMixer>(echo);
     std::array<Signal, 3> out;
     Rng rng(seed);
     double next = 0;
@@ -1614,15 +1701,41 @@ std::array<Signal, 3> play_live(const LiveGun& gun, LiveEcho& echo, float finish
 }
 
 // Sets how much of a gun goes into the echo, so its echo in an open field is as loud as in its finished sound.
-void tune_echo(LiveGun& gun, const Response& field, float finish, float loudness) {
-    LiveEcho echo;
+void tune_echo(LiveGun& gun, LiveEcho& field) {
+    // The echo itself is only ever scaled, so it is played once. Just the recorder's treatment is tried at each level.
+    constexpr int kBlocks = int(kRate) / kBlock + 1;
+    std::vector<float> left(kBlocks * kBlock), right(left), key(left);
+    Rng rng(1);
+    LiveShot shot;
+    shot.start(gun, rng);
+    field.clear();
+    for (int at = 0; at < int(left.size()); at += kBlock) {
+        std::array<float, kBlock> dry{}, a{}, b{};
+        if (shot.playing()) shot.mix(dry.data(), a.data(), b.data(), &key[at]);
+        field.play(a.data(), b.data(), &left[at], &right[at]);
+    }
     double low = 0.02, high = 50;
     for (int i = 0; i < 9; ++i) {
-        gun.send = float(std::sqrt(low * high));
-        echo.build(field);
-        const auto x = play_live(gun, echo, finish, loudness, 1, 1, 1.0, 1);
-        (heard_level({x[1], x[2]}, 0.15, 1.0) < gun.tail_level ? low : high) = gun.send;
+        const float send = float(std::sqrt(low * high));
+        LiveMixer recorder(field);
+        std::array<Signal, 2> heard;
+        for (int at = 0; at < int(left.size()); at += kBlock) {
+            std::array<float, kBlock> l, r;
+            for (int k = 0; k < kBlock; ++k) { l[k] = send * left[at + k]; r[k] = send * right[at + k]; }
+            recorder.finish(l.data(), r.data(), &key[at]);
+            heard[0].insert(heard[0].end(), l.begin(), l.end()); heard[1].insert(heard[1].end(), r.begin(), r.end());
+        }
+        (heard_level(heard, 0.15, 1.0) < gun.tail_level ? low : high) = send;
+        gun.send = send;
     }
+}
+
+// Simulates a gun and makes it ready to fire.
+LiveGun prepare(const Gun& g, const Character& c, uint32_t seed, const LiveStage& stage) {
+    LiveGun gun(g, c, seed, stage);
+    LiveEcho echo = stage.echo;
+    tune_echo(gun, echo);
+    return gun;
 }
 
 void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::vector<Position>& positions, const std::filesystem::path& dir, uint32_t seed, int variants, bool game, bool parts) {
@@ -1631,7 +1744,7 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
     const bool automatic = g.rounds_per_minute > 0;
     std::vector<Shot> shots;
     std::vector<std::future<Shot>> firing;
-    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) firing.push_back(std::async(std::launch::async, fire, std::cref(g), A, burn, seed + i));
+    for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) firing.push_back(std::async(std::launch::async, fire, std::cref(g), A, burn, seed + i, false));
     for (auto& f : firing) shots.push_back(f.get());
     const Character* character = nullptr;
     if (game) {
@@ -1719,24 +1832,25 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
         }
 }
 
-// Position "live": what the game would play. Writes <gun>_<env>_live.wav, and _live_burst.wav for automatic guns.
+// Position "live": what the game would play. Writes <gun>_<env>_live.wav, and _live_burst.wav for automatic guns,
+// and the prepared gun as <gun>.gun.
 void render_live(const std::filesystem::path& dir, const std::string& gun, const std::string& env, uint32_t seed) {
     std::filesystem::create_directories(dir);
     const Vec muzzle{0, 0, 1.5}, ear = kPositions[0].ear;
     auto place = [&](const std::string& name) { Rng rng(1234); Scene s = scenery(name, muzzle, ear, true, 0, rng); s.move(muzzle, ear); return s.response(); };
-    const Response field = place("field");
     auto character = [](const std::string& name) -> const Character* { for (auto& n : kCharacters) if (n.gun == name) return &n.c; return nullptr; };
-    const LiveGun standard(kGuns[0], *character(kGuns[0].name), seed);
+    const LiveStage stage;
     for (auto& g : kGuns) {
         if ((gun != "all" && gun != g.name) || !character(g.name)) continue;
-        LiveGun live(g, *character(g.name), seed);
-        tune_echo(live, field, standard.finish, standard.loudness);
+        const LiveGun live = prepare(g, *character(g.name), seed, stage);
+        if (!live.save(dir / (g.name + ".gun"))) { fprintf(stderr, "could not write %s.gun\n", g.name.c_str()); return; }
         for (auto& e : kEnvironments) {
             if (e == "dry" || (env != "all" && env != e)) continue;
             LiveEcho echo;
+            echo.build(place(e));
             auto save = [&](const char* what, int rounds, double seconds) {
-                echo.build(e == "field" ? field : place(e));
-                auto x = play_live(live, echo, standard.finish, standard.loudness, rounds, 60 / std::max(1.0, double(g.rounds_per_minute)), seconds, seed);
+                echo.clear();
+                auto x = play_live(live, echo, rounds, 60 / std::max(1.0, double(g.rounds_per_minute)), seconds, seed);
                 for (int side = 1; side < 3; ++side) add_at(x[side], x[0], 0);
                 write_wav(dir / (g.name + "_" + e + what), {&x[1], &x[2]});
             };

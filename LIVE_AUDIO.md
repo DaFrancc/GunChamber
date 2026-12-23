@@ -21,14 +21,16 @@ Only the page's live style works this way. Its other styles need clips that are 
 
 ## How a shot is made
 
-1. **Once per gun, when it loads (`LiveGun`):** simulate the gas, finish a whole shot, and keep what every shot shares,
-   eight examples of what differs, and what the recorder did to the level over time. This is the slow part.
+1. **Once per gun (`prepare`, giving a `LiveGun`):** simulate the gas, finish a whole shot, and keep what every shot shares,
+   eight examples of what differs, and what the recorder did to the level over time. This is the slow part, so the
+   result can be saved to a file and loaded instead.
 2. **Per shot (`LiveShot`):** blend two of the examples at random over the shared part. No physics.
 3. **Per place (`Scene`, `LiveEcho`):** turn a list of reflections into one echo that every shot goes through.
 4. **Per block (`LiveMixer`):** add up the shots, run the echo, and level the result.
 
 ## Worth borrowing
 
+- **Save what was slow to make (`LiveGun::save` and `load`).** The game loads small files and never runs the simulation.
 - **Do the slow work at load, and only blend when it plays.** This gained more than all the faster code together.
 - **Nothing on the audio thread allocates, locks or waits.** `LiveMixer` has a fixed set of shots, and every buffer is
   made before playing.
@@ -58,6 +60,20 @@ Only the page's live style works this way. Its other styles need clips that are 
 - The guns sound too alike when played live.
 - The places are random stand-ins, not a real map. `Scene::add` takes one reflection at a time: direction out, direction
   in, distance travelled and strength.
+
+## Loading
+
+On one core of a 2.1 GHz server:
+
+| | Time |
+|---|---|
+| Load a saved gun (0.4 to 2.1 MB), once the system has the file in memory | under 0.5 ms |
+| Prepare a gun from its settings | 100 to 200 ms |
+| The field that guns are prepared in, once for all of them | about 140 ms |
+| Prepare all ten guns on four cores | about 0.5 s |
+
+`./gunsound OUT_DIR all field live` writes the ten `.gun` files. A file from another version is refused, so change
+`kMagic` whenever the layout changes.
 
 ## Measured
 

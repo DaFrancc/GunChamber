@@ -20,8 +20,12 @@ int main() {
     const auto& character = kCharacters[6];  // the 5.56 carbine
     const auto& settings = *std::find_if(kGuns.begin(), kGuns.end(), [&](auto& g) { return g.name == character.gun; });
     auto from = Clock::now();
-    const LiveGun gun(settings, character.c, 1);
-    printf("%s: %.0f ms to load, %.2f MB\nOne block is %.1f ms of sound.\n", settings.name.c_str(), micros(from) / 1000, gun.bytes() / 1e6, kBlock / kRate * 1000);
+    const LiveStage stage;
+    stage.around(settings.brake);
+    printf("%.0f ms once for the field that guns are prepared in\n", micros(from) / 1000);
+    from = Clock::now();
+    const LiveGun gun = prepare(settings, character.c, 1, stage);
+    printf("%s: %.0f ms to prepare, %.2f MB\nOne block is %.1f ms of sound.\n", settings.name.c_str(), micros(from) / 1000, gun.bytes() / 1e6, kBlock / kRate * 1000);
     for (const char* name : {"field", "forest", "valley"}) {
         Rng rng(1234);
         Scene scene = scenery(name, muzzle, ear, true, 0, rng);
@@ -35,7 +39,7 @@ int main() {
         show("  listener moved: trace", traced);
         show("  listener moved: build the echo", built);
         for (int guns : {0, 1, 10, 50}) {
-            auto mixer = std::make_unique<LiveMixer>(echo, gun.finish, gun.loudness);
+            auto mixer = std::make_unique<LiveMixer>(echo);
             std::array<float, kBlock> dry, left, right;
             const double gap = 60.0 / 800 * kRate;
             std::vector<double> next(guns), times;
