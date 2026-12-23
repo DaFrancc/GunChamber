@@ -1,0 +1,74 @@
+# Live gun audio
+
+How the live version works, what is worth borrowing for a game engine, and what is not ready.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `gunsound_prototype.cpp` | The whole simulator, the file export and the live playback. Build lines are at the top. |
+| `tools/bench_live.cpp` | Times loading, moving an echo, and each block of sound. |
+| `tools/export_live.cpp` | Writes the prepared guns and places for the web page. |
+| `web/live.js`, `web/index.html` | The same live mixing in a browser, and the listening page. |
+
+To hear it in a browser:
+
+    g++ -std=c++20 -O3 -march=native -fno-math-errno -fno-trapping-math -fopenmp-simd -pthread -o export_live tools/export_live.cpp
+    ./export_live web
+    python3 -m http.server -d web
+
+Only the page's live style works this way. Its other styles need clips that are not in this repository.
+
+## How a shot is made
+
+1. **Once per gun, when it loads (`LiveGun`):** simulate the gas, finish a whole shot, and keep what every shot shares,
+   eight examples of what differs, and what the recorder did to the level over time. This is the slow part.
+2. **Per shot (`LiveShot`):** blend two of the examples at random over the shared part. No physics.
+3. **Per place (`Scene`, `LiveEcho`):** turn a list of reflections into one echo that every shot goes through.
+4. **Per block (`LiveMixer`):** add up the shots, run the echo, and level the result.
+
+## Worth borrowing
+
+- **Do the slow work at load, and only blend when it plays.** This gained more than all the faster code together.
+- **Nothing on the audio thread allocates, locks or waits.** `LiveMixer` has a fixed set of shots, and every buffer is
+  made before playing.
+- **An exact start inside the block.** `LiveShot::start` takes how far into the block the trigger was pulled. Starting
+  sounds only on a block or frame boundary makes automatic fire uneven.
+- **Echo in short and long pieces (`LiveEcho`).** Short pieces make it answer at once. Long pieces are far cheaper, and
+  their work is spread over eight blocks so that no block is much slower than the rest.
+- **Keep the surroundings, redo only the paths (`Scene::move`).** Runs on a background thread.
+- **Loops the compiler can run on many values at once.** Plain arrays, no branches, `#pragma omp simd`, and `fast_exp`,
+  `fast_log` and `fast_tanh` in place of the library's.
+- **Flush numbers too small to hear to zero.** They made some blocks four times slower.
+
+## Before copying
+
+- This is a prototype in one file, with short names and few checks. Take the ideas and rewrite them in the engine's style.
+- `fast_exp`, `fast_log` and `fast_sin_turns` rely on exact floating-point order. Do not build them with `-ffast-math`
+  or `/fp:fast`.
+- It has been built with GCC and Clang on Linux only. Without `-fopenmp-simd` it still works, but may be much slower.
+- A block is 512 samples (`kBlock`). A mixer that works in smaller pieces, such as Assisi's 256, needs that changed.
+
+## Not ready
+
+- The overload and compression are baked in for a listener close to the gun. They should come after distance and echo.
+- Swapping in a new echo cuts off the one that is ringing. It needs a crossfade. The web page has one, the C++ does not.
+- There is no limiter, so many loud guns at once can go past full scale.
+- When all 256 shots are playing, new ones are dropped rather than replacing the quietest.
+- The guns sound too alike when played live.
+- The places are random stand-ins, not a real map. `Scene::add` takes one reflection at a time: direction out, direction
+  in, distance travelled and strength.
+
+## Measured
+
+One core of a 2.1 GHz server, 10.7 ms blocks, from `tools/bench_live.cpp` with the 5.56 carbine in the field:
+
+| | Mean per block |
+|---|---|
+| Echo alone | 0.08 ms |
+| 1 gun at 800 rounds a minute | 0.09 ms |
+| 10 guns | 0.14 ms |
+| 50 guns | 0.33 ms |
+
+The slowest block seen took 3.7 ms. Moving the listener takes about 30 ms on a background thread. Heavier guns cost more,
+because their shots last longer.

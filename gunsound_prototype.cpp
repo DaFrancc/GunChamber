@@ -1770,4 +1770,5 @@ int main(int argc, char** argv) {
     for (auto& g : kGuns) if (gun == "all" || gun == g.name) jobs.emplace_back(render_gun, std::cref(g), std::cref(envs), std::cref(positions), std::cref(dir), seed, variants, game, parts);
     if (jobs.empty() || envs.empty() || (positions.empty() && !parts)) { puts("unknown gun, environment or position"); return 1; }
     for (auto& j : jobs) j.join();
+    return 0;
 }
