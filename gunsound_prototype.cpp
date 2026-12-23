@@ -783,6 +783,11 @@ Scene scenery(const std::string& name, Vec gun, Vec ear, bool directional, doubl
         objects(s, 0.9, 5, 14, 0.5, 0.15, rng);
         objects(s, 5, 160, 120, 2.0, 0.8, rng);
         trees(s, 4, 330, 400000, 0.22, 130, 0, all, rng);
+        // The low part of a boom goes much further between trunks than the rest, so the deep forest keeps answering quietly.
+        // Without it the echo stops dead where the trees above end. The three rings overlap, so the end has no edge.
+        trees(s, 60, 360, 60000, 0.2, 350, 0, all, rng);
+        trees(s, 180, 480, 60000, 0.2, 350, 0, all, rng);
+        trees(s, 260, 590, 60000, 0.2, 350, 0, all, rng);
     } else if (name == "valley") {
         s.ground(0.75); rough_ground(0.03);
         objects(s, 0.9, 5, 14, 0.5, 0.15, rng);
