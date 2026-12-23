@@ -604,8 +604,11 @@ public:
         gun_ = gun; ear_ = ear;
         for (auto& k : r_.trains) for (auto& s : k) std::fill(s.begin(), s.end(), std::array<float, 4>{});
         ground(ground_);
+        if (walls_) walls_(*this);
         trace();
     }
+    // How to draw the walls again from a new place.
+    void walls(std::function<void(Scene&)> draw) { walls_ = std::move(draw); }
     const Response& response() const { return r_; }
     Response take() { trace(); return std::move(r_); }
     Vec gun() const { return gun_; }
@@ -630,6 +633,7 @@ private:
     std::vector<Thing> things_;
     bool sorted_ = false;
     double ground_ = 0;
+    std::function<void(Scene&)> walls_;
     std::array<std::array<float, 2>, kAngles + 1> by_angle_;  // how much leaves the gun in each direction: [bright, dull]
     Response r_;
 };
@@ -705,6 +709,10 @@ Scene scenery(const std::string& name, Vec gun, Vec ear, bool directional, doubl
             s.scatter(i % 3 ? Branch : Trunk, {r * std::cos(a), r * std::sin(a), 0}, strength, 60, rng);
         }
     };
+    auto walls = [&](Vec low, Vec high, double reflect, double end_reflect, bool roof, int order) {
+        s.walls([=, same = rng](Scene& again) { Rng r = same; box(again, low, high, reflect, end_reflect, roof, order, r); });
+        box(s, low, high, reflect, end_reflect, roof, order, rng);
+    };
     if (name == "field") {
         s.ground(0.75); rough_ground(0.03);
         objects(s, 0.9, 5, 14, 0.5, 0.15, rng);
@@ -731,12 +739,12 @@ Scene scenery(const std::string& name, Vec gun, Vec ear, bool directional, doubl
     } else if (name == "urban") {
         s.ground(0.85); rough_ground(0.008);
         objects(s, 1, 9, 16, 0.5, 0.2, rng);
-        box(s, {-60, -9, 0}, {140, 11, 25}, 0.72, 0.2, false, 14, rng);
+        walls({-60, -9, 0}, {140, 11, 25}, 0.72, 0.2, false, 14);
         for (int i = 0; i < 80000; ++i)  // windows, ledges, parked cars
             s.scatter(i % 2 ? Trunk : Branch, {-60 + 200 * uniform(rng), uniform(rng) < 0.5 ? -9.0 : 11.0, 18 * uniform(rng)}, 0.03, 200, rng);
     } else if (name == "indoor") {
         s.ground(0.85);
-        box(s, {-4, -4, 0}, {26, 4, 3.2}, 0.80, 0.3, true, 16, rng);
+        walls({-4, -4, 0}, {26, 4, 3.2}, 0.80, 0.3, true, 16);
     }
     return s;
 }
@@ -1310,7 +1318,7 @@ class LiveSoften {
 public:
     static constexpr int kTaps = 16;
     LiveSoften() { before_.fill(0.f); }
-    void operator()(float* __restrict x) {
+    void operator()(float* __restrict x, int n = kBlock) {  // n: at least kTaps
         static const std::array<float, kTaps> taps = [] {
             Biquad b = Biquad::make(false, kGameRecorder.low_pass, kRate);
             std::array<float, kTaps> t;
@@ -1318,11 +1326,11 @@ public:
             return t;
         }();
         std::array<float, kBlock + kTaps> in;
-        std::copy(before_.begin(), before_.end(), in.begin()); std::copy(x, x + kBlock, in.begin() + kTaps);
-        std::copy(x + kBlock - kTaps, x + kBlock, before_.begin());
+        std::copy(before_.begin(), before_.end(), in.begin()); std::copy(x, x + n, in.begin() + kTaps);
+        std::copy(x + n - kTaps, x + n, before_.begin());
         const float *__restrict from = in.data() + kTaps, *__restrict h = taps.data();
 #pragma omp simd
-        for (int i = 0; i < kBlock; ++i) {
+        for (int i = 0; i < n; ++i) {
             float sum = 0;
             for (int k = 0; k < kTaps; ++k) sum += h[k] * from[i - k];
             x[i] = sum;
@@ -1336,8 +1344,9 @@ private:
 // One shot being played. Each one blends the examples differently, so no two are the same.
 class LiveShot {
 public:
-    void start(const LiveGun& gun, Rng& rng) {
-        gun_ = &gun; at_ = 0; soften_ = {};
+    // `wait` is how far into the next block the trigger was pulled, to the nearest 0.3 ms, so automatic fire stays even.
+    void start(const LiveGun& gun, Rng& rng, int wait = 0) {
+        gun_ = &gun; at_ = 0; wait_ = std::clamp(wait, 0, kBlock - 1) / LiveSoften::kTaps * LiveSoften::kTaps; soften_ = {};
         std::array<int, LiveGun::kRough> order{0, 1, 2, 3, 4, 5, 6, 7};
         for (int k = 0; k < 4; ++k) std::swap(order[k], order[k + rng() % (LiveGun::kRough - k)]);
         for (int pair = 0; pair < 2; ++pair) {  // one blend for the ear, another for the echo
@@ -1350,31 +1359,34 @@ public:
     bool playing() const { return gun_; }
     // Adds to the block: the dry shot, the shot for the long and the short echo, and the level the echo's compressor listens to.
     void mix(float* __restrict dry, float* __restrict echo_a, float* __restrict echo_b, float* __restrict key) {
+        const int n = int(std::min<size_t>(kBlock - wait_, gun_->steady.size() - at_));
+        dry += wait_; echo_a += wait_; echo_b += wait_; key += wait_; wait_ = 0;
         const float *__restrict s = gun_->steady.data() + at_, *__restrict p = gun_->press.data() + at_, *__restrict v = gun_->volume.data() + at_;
         const float *__restrict a = from_[0] + at_, *__restrict b = from_[1] + at_, *__restrict c = from_[2] + at_, *__restrict d = from_[3] + at_;
         const float ma = much_[0], mb = much_[1], mc = much_[2], md = much_[3], loud = loud_, send_a = gun_->rings ? gun_->send : 0, send_b = gun_->rings ? 0 : gun_->send;
         std::array<float, kBlock> x;
 #pragma omp simd
-        for (int i = 0; i < kBlock; ++i) {
+        for (int i = 0; i < n; ++i) {
             const float one = loud * (s[i] + ma * a[i] + mb * b[i]), two = loud * (s[i] + mc * c[i] + md * d[i]);
             echo_a[i] += send_a * two; echo_b[i] += send_b * two;
             x[i] = fast_tanh(one + 0.12f) - 0.119427f;
         }
-        soften_(x.data());
+        soften_(x.data(), n);
 #pragma omp simd
-        for (int i = 0; i < kBlock; ++i) {
+        for (int i = 0; i < n; ++i) {
             const float level = std::fabs(x[i]), y = fast_tanh(x[i] * p[i]) * v[i], m = std::fabs(y);
             key[i] = key[i] > level ? key[i] : level;
             const float round = 0.6f + 0.38f * fast_tanh((m - 0.6f) * (1 / 0.38f));
             dry[i] += float(kPartLevel) * (m < 0.6f ? y : std::copysign(round, y));
         }
-        at_ += kBlock;
+        at_ += n;
         if (at_ >= gun_->steady.size()) gun_ = nullptr;
     }
 
 private:
     const LiveGun* gun_ = nullptr;
     size_t at_ = 0;
+    int wait_ = 0;
     std::array<const float*, 4> from_;
     std::array<float, 4> much_;
     float loud_ = 1;
@@ -1549,8 +1561,8 @@ private:
 class LiveMixer {
 public:
     LiveMixer(LiveEcho& echo, float finish, float loudness) : echo_(echo), finish_(finish), loudness_(loudness) {}
-    void fire(const LiveGun& gun, Rng& rng) {
-        for (auto& s : shots_) if (!s.playing()) { s.start(gun, rng); return; }
+    void fire(const LiveGun& gun, Rng& rng, int wait = 0) {
+        for (auto& s : shots_) if (!s.playing()) { s.start(gun, rng, wait); return; }
     }
     void block(float* dry, float* left, float* right) {
         alignas(64) std::array<float, kBlock> a{}, b{}, key{}, level;
@@ -1594,7 +1606,7 @@ std::array<Signal, 3> play_live(const LiveGun& gun, LiveEcho& echo, float finish
     double next = 0;
     for (int at = 0; at < seconds * kRate; at += kBlock) {
         std::array<float, kBlock> dry, left, right;
-        while (rounds && next < at + kBlock) { mixer->fire(gun, rng); --rounds; next += interval * kRate; }
+        while (rounds && next < at + kBlock) { mixer->fire(gun, rng, int(next) - at); --rounds; next += interval * kRate; }
         mixer->block(dry.data(), left.data(), right.data());
         out[0].insert(out[0].end(), dry.begin(), dry.end()); out[1].insert(out[1].end(), left.begin(), left.end()); out[2].insert(out[2].end(), right.begin(), right.end());
     }
