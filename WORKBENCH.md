@@ -9,7 +9,8 @@ realistic sound:
 
     rifle_308 punch=7 weight=3 length=0.10 echo=2
 
-To turn recipes into WAV files at distances from 0 to 1,200 m, as far as each gun carries, put them in a file, one per line, and run:
+The page can save what you hear as WAV files. It can also leave out the echo or the drop-off, for a game that makes its own.
+To turn recipes into WAV files from the command line, at distances from 0 to 1,200 m, as far as each gun carries, put them in a file, one per line, and run:
 
     ./gunsound OUT_DIR recipe FILE [field|forest|valley|urban|indoor]
 

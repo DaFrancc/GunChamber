@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Gunshot workbench</title>
-<meta name="claude:search" content="A sound design workbench for synthesized gunshots. A gun simulator runs in the browser: pick one of four guns, drag sliders for punch, weight, blast length, echo and distance, and hear the new shot at once. A chart shows how far each gun carries. Compare two versions, play all four guns in a row, and copy the settings as text. Shows an orange band with a black waveform above groups of sliders. Similar to a drum synthesizer or a sound effects editor.">
+<meta name="claude:search" content="A sound design workbench for synthesized gunshots. A gun simulator runs in the browser: pick one of four guns, drag sliders for punch, weight, blast length, echo and distance, and hear the new shot at once. A chart shows how far each gun carries. Compare two versions, play all four guns in a row, copy the settings as text, and save the sounds as WAV files. Shows an orange band with a black waveform above groups of sliders. Similar to a drum synthesizer or a sound effects editor.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fff,#15130f);--ink:light-dark(#15130f,#fff);--hot:#ff5a0a;--soft:light-dark(#ece9e4,#2b2822);--dim:light-dark(#5f5a52,#b5afa5)}
@@ -33,6 +33,7 @@ canvas{display:block;width:100%;height:104px}
 .k .why{grid-column:1/-1;line-height:1.35}
 #far input{flex:1 1 220px;height:44px;accent-color:var(--hot)}#far b{min-width:5.5em}
 #chart{display:block;width:100%;height:246px;margin:6px 0 12px;font:600 13px Archivo,Arial,sans-serif;fill:var(--ink)}#chart path{fill:none;stroke:var(--dim);stroke-width:2}#chart .me{stroke:var(--hot);stroke-width:4}#chart line{stroke:var(--dim);opacity:.35}#chart .at{stroke:var(--ink);stroke-width:2;opacity:1}#chart .q{fill:var(--dim)}
+.big{background:var(--hot);color:#15130f;font-weight:800;padding:8px 20px}fieldset{border:0;margin:0;padding:0}legend{font-weight:700;padding:0;margin:10px 0 6px}
 textarea{width:100%;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;padding:10px;border:0;border-radius:4px;background:var(--bg);color:var(--ink);resize:vertical}
 .check{display:flex;gap:8px;align-items:center;min-height:44px;font-weight:600}.check input{width:20px;height:20px;accent-color:var(--hot)}
 @media(max-width:520px){#row{grid-template-columns:minmax(0,1fr) 92px}canvas,#top #fire{height:76px}#guns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}#guns button{padding:8px 2px}}
@@ -54,6 +55,12 @@ textarea{width:100%;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;padding
 <div class="o" style="margin-bottom:22px"><button id="slotA">Version A</button><button id="slotB">Version B</button><button id="copyslot"></button><button id="undo" disabled>Undo</button><span class="o" id="starts"></span></div>
 <div class="groups" id="groups"></div>
 <p class="why" style="margin-top:18px">Press a value to put that slider back to normal. Space fires. A and B are two separate versions of the same gun, so you can change one and flip between them.</p>
+</div></div>
+<div class="band"><div class="in">
+<h2>Export sounds</h2>
+<p>Saves WAV files (24-bit stereo, 48 kHz) in one ZIP, using the version of each gun that is switched on.</p>
+<div class="groups" id="pick"></div>
+<div class="o" style="margin-top:16px"><button id="export" class="big"></button><span id="exported" role="status"></span></div>
 </div></div>
 <div class="band soft"><div class="in">
 <h2>Settings as text</h2>
@@ -106,7 +113,7 @@ const world=w=>{S.world=w;for(const g in GUNS)for(const s of'AB')S.set[g][s].wor
 const fresh=()=>({gun:'rifle_308',place:'field',dist:5,auto:true,world:1,at:{},set:{}});
 const read=line=>{const [gun,...w]=line.trim().split(/[\s,]+/);if(!GUNS[gun])return null;const o={};for(const x of w){const m=/^(\w+)=(-?[\d.]+)$/.exec(x);if(!m||!Number.isFinite(+m[2]))return null;if(m[1]==='fall')continue;if(!KNOBS[m[1]])return null;o[m[1]]=+m[2]}return{gun,o:clean(o,gun)}};
 const starts=gun=>STARTS.filter(s=>s[1].split(' ')[0]===gun);
-function restore(saved){S=Object.assign(fresh(),saved&&typeof saved==='object'?saved:{});if(!GUNS[S.gun])S.gun='rifle_308';if(!PLACES[S.place])S.place='field';if(!STEPS.includes(S.dist))S.dist=5;
+function restore(saved){S=Object.assign(fresh(),saved&&typeof saved==='object'?saved:{});if(!GUNS[S.gun])S.gun='rifle_308';if(!PLACES[S.place])S.place='field';if(!STEPS.includes(S.dist))S.dist=5;S.out=Object.fromEntries(Object.entries(PICK).map(([k,[,o]])=>[k,String(S.out?.[k])in o?String(S.out[k]):({guns:'one',far:'here',shots:'3',echo:'on',level:'heard'})[k]]));
  const old=S.set||{},at=S.at||{};if(!(S.v>=2))for(const g in old)for(const s in old[g])if(old[g][s]?.drop===18)delete old[g][s].drop;S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
 const kept=()=>({...S,v:2,set:Object.fromEntries(Object.keys(GUNS).map(g=>[g,Object.fromEntries(['A','B'].map(s=>[s,Object.fromEntries(Object.entries(S.set[g][s]).filter(([n,v])=>v!==mid(n,g)))]))]))});
 const save=()=>{try{localStorage.setItem('gunchamber-workbench',JSON.stringify(kept()))}catch{}};
@@ -114,8 +121,8 @@ const cur=(g=S.gun)=>S.set[g][S.at[g]];
 const recipe=(g=S.gun)=>[g,...Object.entries(cur(g)).filter(([n,v])=>v!==mid(n,g)).map(([n,v])=>n+'='+ +v.toFixed(3))].join(' ');
 
 // ---- simulator, in a worker so the page never stalls
-const JOB=`let m,render;const ready=GunChamber().then(x=>{m=x;render=m.cwrap('gc_render','number',['string','string','number']);postMessage({setup:m.UTF8ToString(m._gc_setup())})},e=>postMessage({failed:String(e)}));
-onmessage=async e=>{await ready;if(e.data.curves){const f=m.cwrap('gc_faded','number',['string','number']);postMessage({curves:e.data.curves.map(r=>e.data.at.map(d=>f(r,d)))});return}const{id,recipe,place,metres}=e.data;try{const n=render(recipe,place,metres),p=m._gc_sound()/4,x=m.HEAPF32.slice(p,p+2*n);postMessage({id,n,x,facts:[m._gc_fact(0),m._gc_fact(1)]},[x.buffer])}catch(err){postMessage({id,n:0,failed:String(err)})}}`;
+const JOB=`let m,render;const ready=GunChamber().then(x=>{m=x;render=m.cwrap('gc_render','number',['string','string','number','number']);postMessage({setup:m.UTF8ToString(m._gc_setup())})},e=>postMessage({failed:String(e)}));
+onmessage=async e=>{await ready;if(e.data.fadedOf){postMessage({id:e.data.id,db:m.cwrap('gc_faded','number',['string','number'])(e.data.fadedOf,e.data.at)});return}if(e.data.curves){const f=m.cwrap('gc_faded','number',['string','number']);postMessage({curves:e.data.curves.map(r=>e.data.at.map(d=>f(r,d)))});return}const{id,recipe,place,metres,seed}=e.data;try{const n=render(recipe,place,metres,seed||1),p=m._gc_sound()/4,x=m.HEAPF32.slice(p,p+2*n);postMessage({id,n,x,facts:[m._gc_fact(0),m._gc_fact(1)]},[x.buffer])}catch(err){postMessage({id,n:0,failed:String(err)})}}`;
 function sound(gun=S.gun,metres=S.dist){
  if(S.place==='urban')metres=Math.min(metres,STREET);
  const r=recipe(gun),key=r+'|'+S.place+'|'+metres;
@@ -197,7 +204,43 @@ function paint(){const o=cur(),slot=S.at[S.gun];
  $('auto').checked=S.auto;$('copyslot').textContent=slot==='A'?'Copy A over B':'Copy B over A';$('undo').disabled=!undo.length;
  if(painted!==S.gun){painted=S.gun;$('starts').innerHTML='<span>Start again from</span>'+starts(S.gun).map((s,i)=>`<button id="start-${i}">${s[0]}</button>`).join('');starts(S.gun).forEach((s,i)=>$('start-'+i).onclick=()=>{remember(JSON.stringify(cur()));S.set[S.gun][S.at[S.gun]]={...read(s[1]).o,world:S.world};paint();one(0)})}
  if(document.activeElement!==$('text'))$('text').value=recipe();
- chart();save()}
+ chart();if($('out-guns-one'))offer();save()}
+
+// ---- export
+const PICK={guns:['Guns',{one:'This gun',all:'All four'}],far:['Distances',{here:'Where I am standing',set:'Near to far, 5 distances'}],shots:['Different shots of each',{1:'1',3:'3',5:'5'},'Several slightly different shots stop a gun sounding like a recording when it fires again and again.'],
+ echo:['Echo',{on:'With echo',off:'Without echo'},'Without echo is for a game that makes its own. Alone it is just a very short bang.'],level:['Volume',{heard:'As heard here',full:'Full volume'},'Full volume leaves out the drop-off, for a game that makes distant sounds quieter by itself.']};
+const plan=()=>{const e=S.out,guns=e.guns==='all'?Object.keys(GUNS):[S.gun],list=[];for(const g of guns){const r=reach(g),street=S.place==='urban';
+  let ds=e.far==='set'?[0,25,...[.2,.5,.8].map(k=>Math.round(r*k/5)*5)]:[S.dist];if(street)ds=e.far==='set'?[0,10,25,60,STREET]:ds.map(d=>Math.min(d,STREET));
+  for(const d of[...new Set(ds)].filter(d=>d<r).sort((a,b)=>a-b))for(let n=1;n<=+e.shots;n++)list.push({g,d,n,recipe:recipe(g)})}return list};
+let saver=null,making=false,ready=null;
+const names=j=>`${j.g}/${j.g}_${S.out.echo==='off'?'dry':S.place}_${j.d?String(j.d).padStart(4,'0')+'m':'at_gun'}_${j.n}.wav`;
+function offer(){const n=plan().length,mb=n*(S.out.echo==='off'?.12:S.place==='valley'?1.4:.9);$('export').disabled=making||!saver||!n;if(!making)$('export').textContent=n?`Save ${n} sound${n>1?'s':''}, about ${mb<1?mb.toFixed(1):Math.round(mb)} MB`:'Out of earshot here';
+ for(const k in PICK)for(const v in PICK[k][1])press(`out-${k}-${v}`,String(S.out[k])===v)}
+function wav(m,gain){const n=m.n,b=new DataView(new ArrayBuffer(44+n*6)),t=(o,s)=>[...s].forEach((c,i)=>b.setUint8(o+i,c.charCodeAt(0)));
+ t(0,'RIFF');b.setUint32(4,36+n*6,true);t(8,'WAVEfmt ');b.setUint32(16,16,true);b.setUint16(20,1,true);b.setUint16(22,2,true);b.setUint32(24,48000,true);b.setUint32(28,288000,true);b.setUint16(32,6,true);b.setUint16(34,24,true);t(36,'data');b.setUint32(40,n*6,true);
+ for(let i=0,o=44;i<n;i++)for(const c of[0,n]){let v=m.x[c+i]*gain;const a=Math.abs(v);if(gain>1&&a>.6)v=Math.sign(v)*(.6+.38*Math.tanh((a-.6)/.38));const q=Math.round(Math.max(-1,Math.min(1,v))*8388607);b.setInt16(o,q&65535,true);b.setInt8(o+2,q>>16);o+=3}return new Uint8Array(b.buffer)}
+const CRC=Uint32Array.from({length:256},(_,i)=>{for(let k=0;k<8;k++)i=i&1?i>>>1^0xEDB88320:i>>>1;return i});
+function zip(files){const parts=[],dir=[],now=new Date,date=(now.getFullYear()-1980)<<9|(now.getMonth()+1)<<5|now.getDate(),time=now.getHours()<<11|now.getMinutes()<<5;let at=0,size=0;
+ for(const[name,data]of files){let c=-1;for(const v of data)c=CRC[(c^v)&255]^c>>>8;c=~c>>>0;const label=new TextEncoder().encode(name),head=(central)=>{const h=new DataView(new ArrayBuffer(central?46:30));let o=0;const w=(v,n)=>{n===4?h.setUint32(o,v,true):h.setUint16(o,v,true);o+=n};
+   w(central?0x02014b50:0x04034b50,4);if(central)w(20,2);w(20,2);w(0,2);w(0,2);w(time,2);w(date,2);w(c,4);w(data.length,4);w(data.length,4);w(label.length,2);w(0,2);if(central){w(0,2);w(0,2);w(0,2);w(0,4);w(at,4)}return h.buffer};
+  dir.push(head(true),label);size+=46+label.length;parts.push(head(false),label,data);at+=30+label.length+data.length}
+ const e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,size,true);e.setUint32(16,at,true);return new Blob([...parts,...dir,e.buffer],{type:'application/zip'})}
+function shot(j,place,metres){return new Promise((ok,no)=>{const id=++ask;waiting.set(id,m=>m.n?ok(m):no(Error(m.failed||'no sound')));worker.postMessage({id,recipe:j.recipe,place,metres:metres,seed:j.n})})}
+const faded=(r,at)=>new Promise(ok=>{const id=++ask;waiting.set(id,m=>ok(m.db));worker.postMessage({id,fadedOf:r,at})});
+async function make(){const list=plan(),dry=S.out.echo==='off',full=S.out.level==='full',place=dry?'dry':S.place,files=[],lines=[];
+ for(const[i,j]of list.entries()){$('export').textContent=`Making ${i+1} of ${list.length}…`;const m=await shot(j,place,j.d),db=full?await faded(j.recipe,j.d||.9):0;files.push([names(j),wav(m,10**(db/20))])}
+ for(const g of new Set(list.map(j=>j.g)))lines.push(recipe(g),`  silent at ${Math.round(reach(g))} m, ${cur(g).drop} dB quieter by ${Math.round(Math.min(50,reach(g)/4))} m, ${cur(g).fade} dB more by the end of its range`);
+ files.push(['settings.txt',new TextEncoder().encode(['GunChamber sounds','Place: '+(dry?'none, no echo':PLACES[S.place]),'Volume: '+(full?'full, without the drop-off':'as heard at each distance'),'','Paste a line below into the workbench page to get the gun back:','',...lines,''].join('\r\n'))]);
+ return{name:(S.out.guns==='all'?'guns':S.gun)+'_'+(dry?'dry':S.place)+'.zip',blob:zip(files)}}
+async function save_out(){const key=JSON.stringify([S.out,S.place,plan()]);making=true;offer();$('exported').textContent='';
+ try{if(ready?.key!==key)ready={key,...await make()};$('export').textContent='Waiting for you to confirm…';await saver.save({filename:ready.name,data:ready.blob});$('exported').textContent='Saved '+ready.name+'.'}
+ catch(e){const c=e?.code;$('exported').textContent=c==='declined'?'Not saved. Press again if you change your mind.':c==='rate_limited'?'Too many saves at once. Wait a moment and press again.':c==='host_unavailable'?'This app cannot save files. Open the page in a browser on a computer.':c?'Saving is not available here ('+c+').':'That did not work: '+(e?.message||e)}
+ making=false;offer()}
+async function setup_out(){$('pick').innerHTML=Object.entries(PICK).map(([k,[t,o,why]])=>`<fieldset><legend>${t}</legend><div class="o">${Object.entries(o).map(([v,l])=>`<button id="out-${k}-${v}">${l}</button>`).join('')}</div>${why?`<div class="why" style="margin-top:6px">${why}</div>`:''}</fieldset>`).join('');
+ for(const k in PICK)for(const v in PICK[k][1])$(`out-${k}-${v}`).onclick=()=>{S.out[k]=v;$('exported').textContent='';paint()};$('export').onclick=save_out;
+ // on claude.ai the page has to ask to save; opened from the repository it can just do it
+ saver=window.claude?.use?await window.claude.use('downloads'):{save:async({filename,data})=>{const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}};
+ if(!saver)$('exported').textContent='Saving is not available in this view.';offer()}
 
 // ---- start
 async function start(kept){
@@ -206,7 +249,7 @@ async function start(kept){
   worker.onerror=e=>fail(Error(e.message||'the simulator stopped'));
   worker.onmessage=e=>{const m=e.data;if(m.failed&&!m.id)return fail(Error(m.failed));
    if(m.setup){const d=JSON.parse(m.setup);KNOBS=d.knobs;STARTS=d.starts;OWN=d.own;let saved=kept;if(!saved?.set)try{saved=JSON.parse(localStorage.getItem('gunchamber-workbench'))}catch{}
-    restore(saved);build();$('main').hidden=false;$('fire').disabled=false;paint();refresh(false);window.claude?.hot?.snapshot?.(kept);return}
+    restore(saved);build();setup_out();$('main').hidden=false;$('fire').disabled=false;paint();refresh(false);window.claude?.hot?.snapshot?.(kept);return}
    if(m.curves){curves=m.curves;chart();return}
    waiting.get(m.id)?.(m);waiting.delete(m.id)}
  }catch(e){fail(e)}}

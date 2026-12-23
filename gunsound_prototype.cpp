@@ -2105,7 +2105,10 @@ public:
         const double blast = peak_of(fired.shot.blast);
         facts = {fired.shot.exit.velocity, fired.shot.exit.pressure, blast * d.size};
         const double from = metres <= 0 ? 0.9 : metres;
-        auto mix = room(place, metres, g.brake, d).place(layered(g, fired.shot, d));
+        const Takes shots = layered(g, fired.shot, d);
+        // Without echoes a shot is too short to measure how loud it is, so it gets the volume it has in a field.
+        const bool dry = place == "dry";
+        auto mix = room(dry ? "field" : place, metres, g.brake, d).place(shots);
         // Changing the powder or the barrel is heard in full. Between guns the difference is squeezed.
         double own_level = dimmed_;
         if (d.powder != 1 || d.barrel != 1) {
@@ -2114,7 +2117,13 @@ public:
             own_level += 13 * std::log10(blast / normal_[g.name]);
         }
         trim_start(mix);
-        record_directed(mix, d, facts.blast, from, own_level - faded(from, falloff_of(g.name, d)), body_of(g.name, d));
+        const double level = own_level - faded(from, falloff_of(g.name, d)), body = body_of(g.name, d);
+        const double gain = record_directed(mix, d, facts.blast, from, level, body);
+        if (dry) {
+            mix = room(place, metres, g.brake, d).place(shots);
+            trim_start(mix);
+            record_directed(mix, d, facts.blast, from, level, body, gain);
+        }
         trim_end(mix);
         return mix;
     }
@@ -2264,7 +2273,8 @@ private:
         return out;
     }
 
-    static void record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres, double own_level, double body) {
+    // Returns the gain it ended with. Given one, it uses that instead of measuring.
+    static double record_directed(std::array<Signal, 2>& mix, const Direction& d, double blast, double metres, double own_level, double body, double given = -1) {
         const Recorder &plain = kRecorders[0], &movie = kRecorders[1];
         auto between = [&](double Recorder::*what) { return plain.*what + d.film * (movie.*what - plain.*what); };
         Recorder r{"directed", between(&Recorder::overload_db), between(&Recorder::ratio), between(&Recorder::threshold), between(&Recorder::release),
@@ -2289,7 +2299,9 @@ private:
         // distance.
         const double first = std::max(1e-9, heard_level(mix, 0.005, 0.405)), whole = heard_level(mix, 0.005, 2.005) * std::sqrt(5.0);
         const double late = std::clamp(std::log(metres / 5) / std::log(20.0), 0.0, 1.0) * 20 * std::log10(std::max(1.0, whole / first));
-        round_off_peaks(mix, std::pow(10, (level - late) / 20) / first);
+        const double gain = given >= 0 ? given : std::pow(10, (level - late) / 20) / first;
+        round_off_peaks(mix, gain);
+        return gain;
     }
 };
 
