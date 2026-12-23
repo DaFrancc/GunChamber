@@ -22,8 +22,8 @@ Only the page's live style works this way. Its other styles need clips that are 
 ## How a shot is made
 
 1. **Once per gun (`prepare`, giving a `LiveGun`):** simulate the gas, finish a whole shot, and keep what every shot shares,
-   eight examples of what differs, and what the recorder did to the level over time. This is the slow part, so the
-   result can be saved to a file and loaded instead.
+   four examples of what differs, and what goes into the echo. The overload and the gun's tone are already in them. This is
+   the slow part, so the result can be saved to a file and loaded instead.
 2. **Per shot (`LiveShot`):** blend two of the examples at random over the shared part. No physics.
 3. **Per place (`Scene`, `LiveEcho`):** turn a list of reflections into one echo that every shot goes through.
 4. **Per block (`LiveMixer`):** add up the shots, run the echo, and level the result.
@@ -32,6 +32,9 @@ Only the page's live style works this way. Its other styles need clips that are 
 
 - **Save what was slow to make (`LiveGun::save` and `load`).** The game loads small files and never runs the simulation.
 - **Do the slow work at load, and only blend when it plays.** This gained more than all the faster code together.
+- **Most of the noise belongs to the gun (`kOwn`, `kNew`).** With new noise for every shot, two shots of one gun differed as
+  much as two guns, so nobody could learn them. Now about 72% of the noise is the same every time.
+- **Tone after overload (`toned`).** Overload flattens whatever tone goes into it, which makes every gun alike.
 - **Nothing on the audio thread allocates, locks or waits.** `LiveMixer` has a fixed set of shots, and every buffer is
   made before playing.
 - **An exact start inside the block.** `LiveShot::start` takes how far into the block the trigger was pulled. Starting
@@ -61,7 +64,6 @@ Only the page's live style works this way. Its other styles need clips that are 
 - Swapping in a new echo cuts off the one that is ringing. It needs a crossfade. The web page has one, the C++ does not.
 - There is no limiter, so many loud guns at once can go past full scale.
 - When all 256 shots are playing, new ones are dropped rather than replacing the quietest.
-- The guns sound too alike when played live.
 - The places are random stand-ins, not a real map. `Scene::add` takes one reflection at a time: direction out, direction
   in, distance travelled and strength.
 
@@ -71,7 +73,7 @@ On one core of a 2.1 GHz server:
 
 | | Time |
 |---|---|
-| Load a saved gun (0.4 to 2.1 MB), once the system has the file in memory | under 0.5 ms |
+| Load a saved gun (0.1 to 0.9 MB), once the system has the file in memory | under 0.5 ms |
 | Prepare a gun from its settings | 40 to 120 ms, and about 200 ms for the .50s |
 | The field that guns are prepared in, once for all of them | about 140 ms |
 | Prepare all ten guns on four cores | about 0.5 s |
@@ -87,8 +89,8 @@ One core of a 2.1 GHz server, 10.7 ms blocks, from `tools/bench_live.cpp` with t
 |---|---|
 | Nothing playing | 0.004 ms |
 | 1 gun at 800 rounds a minute | 0.05 ms |
-| 10 guns | 0.08 ms |
-| 50 guns | 0.23 ms |
+| 10 guns | 0.05 ms |
+| 50 guns | 0.06 ms |
 
-The slowest block in the last runs took 0.8 ms, and 3.7 ms in earlier ones on this shared server. Moving the listener takes about 30 ms on a background thread. Heavier guns cost more,
-because their shots last longer.
+The slowest block in the last runs took 1.5 ms, and 3.7 ms in earlier ones on this shared server. Moving the listener
+takes about 30 ms on a background thread.

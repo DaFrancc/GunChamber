@@ -52,8 +52,7 @@ int main(int argc, char** argv) {
     for (auto& g : kGuns) {
         const LiveGun gun = prepare(g, character(g.name), 1, stage);
         std::vector<float> all;
-        for (auto* v : {&gun.steady, &gun.press, &gun.volume}) all.insert(all.end(), v->begin(), v->end());
-        for (auto& v : gun.rough) all.insert(all.end(), v.begin(), v.end());
+        for (auto* v : gun.all()) all.insert(all.end(), v->begin(), v->end());
         write_floats(dir / ("live_" + g.name + ".wav"), all);
         printf("%s\"%s\": [%.4f, %d]", &g == &kGuns[0] ? "" : ", ", g.name.c_str(), gun.send, int(gun.rings));
     }
