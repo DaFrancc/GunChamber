@@ -30,9 +30,9 @@ EMSCRIPTEN_KEEPALIVE const char* gc_setup() {
         snprintf(line, sizeof line, "%s[\"%s\",\"%s\"]", &start == &kStarts[0] ? "" : ",", start.name, start.recipe);
         s += line;
     }
-    s += "],\"carry\":{";
-    for (auto& [gun, metres] : kCarry) {
-        snprintf(line, sizeof line, "%s\"%s\":%g", gun == kCarry.begin()->first ? "" : ",", gun.c_str(), metres);
+    s += "],\"own\":{";
+    for (auto& [gun, own] : kFalloff) {
+        snprintf(line, sizeof line, "%s\"%s\":{\"carry\":%g,\"drop\":%g,\"fade\":%g}", gun == kFalloff.begin()->first ? "" : ",", gun.c_str(), own.carry, own.drop, own.fade);
         s += line;
     }
     return (s += "}}").c_str();
@@ -57,7 +57,7 @@ EMSCRIPTEN_KEEPALIVE int gc_render(const char* recipe, const char* place, double
 EMSCRIPTEN_KEEPALIVE double gc_faded(const char* recipe, double metres) {
     std::string gun;
     Direction d;
-    return read_recipe(recipe, gun, d) ? faded(metres, carry_of(gun, d), d) : -1;
+    return read_recipe(recipe, gun, d) ? faded(metres, falloff_of(gun, d)) : -1;
 }
 EMSCRIPTEN_KEEPALIVE const float* gc_sound() { return sound.data(); }
 EMSCRIPTEN_KEEPALIVE double gc_fact(int which) { return which >= 0 && which < 3 ? facts[which] : 0; }

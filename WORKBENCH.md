@@ -24,7 +24,7 @@ them from there. After changing the simulator, rebuild `web/gunchamber.js` with 
 
 `faded` in `gunsound_prototype.cpp` decides how much quieter a shot is, in three stages: it drops a little in the first 50 m
 (`drop`), slowly after that while the sound changes character (`fade`), and goes to nothing over the last 40% of its range. `carry`
-is that range in metres and `kCarry` has each gun's own. `world` stretches all of it, so a new map size is one number.
+is that range in metres. `kFalloff` has each gun's own three numbers: weaker guns drop faster as well as carrying less far. `world` stretches all of it, so a new map size is one number.
 Beyond its range a gun is silent, so a game can skip the sound altogether.
 
 Not in it yet: the crack of a passing bullet, full auto, and the other guns' starting points.
