@@ -8,8 +8,8 @@
 // Writes OUT_DIR/<gun>_<environment>_<position>_{natural,produced}.wav (finished stereo mixes) and dry mono layers
 // OUT_DIR/<gun>_dry_{blast,jet,action}.wav. All 48 kHz, 32-bit float. Extra variants of a shot end in _v2, _v3, ...
 // Full-auto guns also get a 10-round burst, OUT_DIR/<gun>_<environment>_<position>_burst_<mix>.wav.
-// The game style trades realism for guns that are easy to tell apart. It writes one mix, ..._game.wav, and for
-// hand-operated guns <gun>_cycle.wav, the bolt or pump being worked.
+// The game style trades realism for guns that are easy to tell apart. It writes one mix, ..._game.wav,
+// without any action sounds.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -70,34 +70,37 @@ const std::vector<Gun> kGuns = {
 
 // ---------------------------------------------------------------- game style
 
-// Real guns are hard to tell apart. The game style starts from the same simulated shot and exaggerates what differs:
-// size (pitch), a resonance of its own, a body thump, how long it rings, and the noise of its mechanism.
+// Real guns are hard to tell apart. The game style keeps the complete simulated shot and adds layers to it, so every gun
+// stays full from the attack to the last echo. Identity comes from size (pitch), the balance of the layers and a mild
+// resonance. Carving frequencies or echoes away also separates guns, but leaves them sounding hollow or like toys.
 struct Character {
     double scale;                                    // stretches the shot in time: above 1 is lower and bigger
+    double snap_level, snap_ms;                      // a hard supersonic-style crack on the front, relative to the blast peak
+    double weight_scale, weight_level;               // a slowed-down copy underneath: chest and low end
+    double roar_scale, roar_level;                   // the burning gas, slowed down: a rough, fiery body after the attack
     double low_db, high_db;                          // tilt below 160 Hz and above 3 kHz
-    double formant_hz, formant_db, formant_q;        // the gun's own resonance, which colours the shot and its echoes
-    double thump_hz, thump_level, thump_seconds;     // body, relative to the blast peak
+    double formant_hz, formant_db, formant_q;        // the gun's own resonance
+    double thump_hz, thump_level, thump_seconds;     // pitched body
     double tail_db, tail_seconds;                    // echo level and an extra decay time (0 = leave alone)
     double drive_db;
-    double action_level;                             // mechanism, relative to the peak of the finished shot
-    double loudness_db;                              // level of the first 0.2 s, so files keep the order of power
+    double loudness_db;                              // loudness above 250 Hz over the first 0.4 s, which sets the order of power
     double attack_db;                                // extra punch in the first few milliseconds of every round
 };
 
 struct NamedCharacter { std::string gun; Character c; };
 const std::vector<NamedCharacter> kCharacters = {
     // Ordered by how powerful each should feel, strongest first.
-    //               size  low high  resonance          thump              tail          drive action loudness attack
-    {"sniper_50",   {1.75,  6, -1,   110,  5, 0.8,   47, 0.36, 0.170,   4, 0.00,   5, 0.32, -11.0, 11}},  // intimidating: huge boom that keeps rolling
-    {"hmg_50",      {1.60,  5, -2,   175,  9, 1.2,   62, 0.32, 0.090,   0, 1.50,   5, 0.60, -13.0, 8}},  // slow pounding and big iron clank
-    {"shotgun_12",  {1.45,  3,  2,   600,  7, 0.7,   76, 0.32, 0.080,  -1, 1.20,   8, 0.45, -13.5, 8}},  // powerful, thick blast, then the pump
-    {"gpmg_762",    {1.15, -1,  0,   300, 10, 1.6,  112, 0.20, 0.040,  -4, 0.80,   4, 0.50, -16.0, 4}},  // chugging, with belt rattle
-    {"rifle_308",   {0.85, -5,  4,  2000,  8, 1.2,  170, 0.10, 0.050,   7, 0.00,   3, 0.18, -16.5, 2}},  // sharp crack, long lonely echo
-    {"rifle_ak",    {1.10, -2, -3,   800, 13, 1.8,  130, 0.16, 0.045,  -3, 0.90,   6, 0.55, -17.0, 4}},  // hollow bark and loose clatter
-    {"carbine_556", {0.62, -8,  7,  3100,  9, 1.4,  240, 0.07, 0.025,  -1, 1.10,   0, 0.35, -18.0, 0}},  // thin, very bright, springy
-    {"pistol_45",   {1.20,  0, -8,   520, 11, 1.6,  175, 0.26, 0.038,  -7, 0.75,   0, 0.42, -20.0, 2}},  // round, heavy thunk
-    {"smg_9mm",     {0.80, -6, -9,   980, 10, 2.0,  255, 0.20, 0.022, -13, 0.45,  -2, 0.55, -22.0, 0}},  // dry, tight, muffled patter
-    {"pistol_9mm",  {0.60, -9,  3,  1350, 10, 1.5,  340, 0.12, 0.018, -10, 0.60,  -4, 0.30, -23.0, 0}},  // quick bright snap, the weakest
+    //               size  snap        weight      roar        low high resonance        thump            tail      drive loud  attack
+    {"sniper_50",   {1.10, 1.1, 0.45,  2.2, 0.55,  5.0, 0.90,  -3,  6,   650, 5, 0.6,   50, 0.13, 0.120,  7, 0.0,   6, -15.5, 3}},
+    {"hmg_50",      {1.25, 0.5, 0.40,  1.9, 0.50,  3.5, 0.55,  -2,  3,   330, 6, 1.0,   64, 0.14, 0.080,  2, 2.4,   5, -16.5, 3}},
+    {"shotgun_12",  {1.30, 0.0, 0.30,  1.8, 0.60,  6.5, 0.75,   1,  1,   520, 5, 0.8,   80, 0.16, 0.070,  3, 2.0,   6, -17.0, 3}},
+    {"gpmg_762",    {1.05, 0.4, 0.28,  1.6, 0.50,  2.5, 0.30,   1, -1,   380, 6, 1.2,  108, 0.14, 0.045,  1, 2.0,   4, -18.0, 2}},
+    {"rifle_308",   {0.85, 0.0, 0.25,  1.0, 0.00,  1.0, 0.00,  -5,  4,  2000, 8, 1.2,  170, 0.10, 0.050,  7, 0.0,   3, -18.5, 2}},
+    {"rifle_ak",    {1.05, 0.4, 0.28,  1.6, 0.40,  3.0, 0.35,   0,  0,   820, 8, 1.4,  130, 0.12, 0.045,  4, 2.4,   6, -18.5, 2}},
+    {"carbine_556", {0.75, 0.6, 0.20,  1.5, 0.40,  2.0, 0.25,  -2,  4,  3000, 6, 1.2,  210, 0.10, 0.035,  4, 2.6,   3, -19.0, 1}},
+    {"pistol_45",   {1.15, 0.0, 0.25,  1.7, 0.50,  4.0, 0.45,   1, -2,   560, 6, 1.2,  165, 0.16, 0.045,  2, 1.8,   4, -20.0, 2}},
+    {"smg_9mm",     {0.90, 0.0, 0.20,  1.5, 0.40,  2.5, 0.30,   0, -4,  1050, 7, 1.5,  235, 0.12, 0.030, -2, 1.3,   3, -20.5, 1}},
+    {"pistol_9mm",  {0.78, 0.4, 0.18,  1.6, 0.50,  3.0, 0.35,   0,  2,  1500, 6, 1.2,  260, 0.12, 0.030,  2, 1.6,   3, -20.5, 1}},
 };
 
 // ---------------------------------------------------------------- stage 1: interior ballistics
@@ -388,68 +391,6 @@ Signal action_sound(const Gun& g, Rng& rng) {
     return out;
 }
 
-// The game style's mechanisms: each has a recognizable rhythm and material. `moving` is what happens with the shot,
-// `cycle` is working a bolt or pump by hand afterwards, exported separately so a game can time it to the animation.
-struct Mechanism { Signal moving, cycle; };
-
-Mechanism mechanism(const std::string& gun, Rng& rng) {
-    Mechanism m{Signal(size_t(0.4 * kRate), 0.0), {}};
-    // Struck metal: a cluster of ringing modes plus a short contact noise.
-    auto hit = [&](Signal& out, double at, double level, double low, double high, double decay) {
-        const int start = int(at * kRate);
-        for (int k = 0; k < 18; ++k) {
-            const double f = low * std::pow(high / low, uniform(rng)), tau = decay * std::pow(low / f, 0.3) * (0.6 + 0.8 * uniform(rng));
-            const double a = level * gaussian(rng) / 4.2, phase = 2 * kPi * uniform(rng);
-            for (int i = 0; start + i < int(out.size()) && i < 7 * tau * kRate; ++i)
-                out[start + i] += a * std::exp(-i / (tau * kRate)) * std::sin(2 * kPi * f * i / kRate + phase);
-        }
-        for (int i = 0; i < int(0.005 * kRate) && start + i < int(out.size()); ++i) out[start + i] += level * 0.7 * gaussian(rng) * std::exp(-i / (0.0009 * kRate));
-    };
-    // Metal sliding on metal: rough noise that swells with speed.
-    auto slide = [&](Signal& out, double at, double seconds, double level, double low, double high) {
-        Signal n(size_t(seconds * kRate));
-        double grain = 0;
-        for (size_t i = 0; i < n.size(); ++i) {
-            if (i % 90 == 0) grain = 0.4 + 0.9 * uniform(rng);
-            n[i] = level * grain * gaussian(rng) * std::sin(kPi * double(i) / n.size());
-        }
-        n = filtered(filtered(std::move(n), true, low), false, high);
-        for (size_t i = 0; i < n.size() && size_t(at * kRate) + i < out.size(); ++i) out[size_t(at * kRate) + i] += n[i];
-    };
-    Signal& a = m.moving;
-    if (gun == "rifle_308") hit(a, 0.001, 1, 900, 4000, 0.008);
-    if (gun == "shotgun_12") { hit(a, 0.024, 0.8, 330, 2600, 0.026); hit(a, 0.070, 1, 420, 3600, 0.030); }  // heavy receiver
-    if (gun == "sniper_50") { hit(a, 0.030, 0.7, 260, 2200, 0.030); hit(a, 0.105, 1, 220, 2600, 0.055); }
-    if (gun == "pistol_9mm") { hit(a, 0.018, 0.7, 2200, 8000, 0.006); hit(a, 0.046, 1, 2600, 9000, 0.009); }
-    if (gun == "pistol_45") { hit(a, 0.028, 0.8, 900, 4200, 0.012); hit(a, 0.082, 1, 1000, 5000, 0.018); }
-    if (gun == "rifle_ak") {
-        hit(a, 0.012, 0.8, 600, 3600, 0.018); hit(a, 0.034, 1, 480, 4200, 0.024); hit(a, 0.062, 0.9, 700, 5200, 0.022);
-        for (int i = 0; i < 5; ++i) hit(a, 0.02 + 0.06 * uniform(rng), 0.3, 1200, 6000, 0.012);  // loose parts
-    }
-    if (gun == "carbine_556") {
-        hit(a, 0.020, 0.5, 1800, 7000, 0.008); hit(a, 0.052, 0.8, 2000, 8000, 0.010);
-        for (double f : {1180.0, 1610.0, 2240.0, 2930.0})  // the buffer spring rings
-            for (int i = 0; i < int(0.2 * kRate); ++i) a[int(0.006 * kRate) + i] += 0.28 * std::exp(-i / (0.055 * kRate)) * std::sin(2 * kPi * f * i / kRate * (1 + 0.012 * std::sin(2 * kPi * 38 * i / kRate)));
-    }
-    if (gun == "smg_9mm") { hit(a, 0.014, 0.8, 1500, 4500, 0.006); hit(a, 0.040, 1, 1100, 3800, 0.010); }
-    if (gun == "gpmg_762") {
-        hit(a, 0.022, 1, 380, 2800, 0.022); hit(a, 0.056, 0.8, 450, 3200, 0.022);
-        for (int i = 0; i < 12; ++i) hit(a, 0.008 + 0.075 * uniform(rng), 0.32, 3200, 9000, 0.010);  // belt links
-    }
-    if (gun == "hmg_50") { hit(a, 0.030, 1, 210, 1900, 0.045); hit(a, 0.078, 0.9, 260, 2400, 0.050); }
-    if (gun == "rifle_308") {
-        Signal& c = m.cycle; c.assign(size_t(1.0 * kRate), 0.0);
-        hit(c, 0.00, 0.7, 1400, 6000, 0.012); slide(c, 0.06, 0.14, 0.9, 1500, 7000); hit(c, 0.20, 1, 900, 5000, 0.020);
-        slide(c, 0.33, 0.14, 0.9, 1300, 6500); hit(c, 0.47, 0.9, 1000, 5500, 0.016); hit(c, 0.58, 0.9, 1600, 7000, 0.012);
-    }
-    if (gun == "shotgun_12") {
-        Signal& c = m.cycle; c.assign(size_t(0.7 * kRate), 0.0);
-        slide(c, 0.00, 0.09, 1.4, 700, 4500); hit(c, 0.085, 1.2, 420, 3600, 0.022);
-        slide(c, 0.19, 0.09, 1.4, 800, 5000); hit(c, 0.275, 1.4, 500, 4200, 0.024);
-    }
-    return m;
-}
-
 // ---------------------------------------------------------------- stage 6: environments
 
 struct Vec { double x, y, z; };
@@ -691,24 +632,43 @@ void shape_tail(Impulses& ir, double direct_seconds, double db, double seconds) 
         }
 }
 
-// Game style: give one simulated shot its gun's character.
-void add_character(Takes& takes, const Character& c, Rng& rng) {
-    for (auto& t : takes) {
-        const double peak = [&] { double p = 0; for (double v : t) p = std::max(p, std::fabs(v)); return p; }();
-        Signal x(size_t(std::max(t.size() * c.scale, 9 * c.thump_seconds * kRate)), 0.0);
-        for (size_t i = 0; i < x.size(); ++i) {
-            const double at = i / c.scale;
-            const size_t j = size_t(at);
-            if (j + 1 < t.size()) x[i] = t[j] + (at - j) * (t[j + 1] - t[j]);
-        }
+Signal slowed(const Signal& x, double scale) {
+    Signal y(size_t(x.size() * scale), 0.0);
+    for (size_t i = 0; i < y.size(); ++i) {
+        const double at = i / scale;
+        const size_t j = size_t(at);
+        if (j + 1 < x.size()) y[i] = x[j] + (at - j) * (x[j + 1] - x[j]);
+    }
+    return y;
+}
+
+// Game style: layer one simulated shot into its gun's character. `jets` are the takes' jet noise on its own.
+void add_character(Takes& takes, const Takes& jets, const Character& c, Rng& rng) {
+    auto top = [](const Signal& x) { double p = 1e-12; for (double v : x) p = std::max(p, std::fabs(v)); return p; };
+    for (int k = 0; k < kTakes; ++k) {
+        const double peak = top(takes[k]);
+        Signal x = slowed(takes[k], c.scale);
+        auto mix = [&](const Signal& layer, double level) {
+            if (level <= 0) return;
+            const double g = level * peak / top(layer);
+            if (x.size() < layer.size()) x.resize(layer.size(), 0.0);
+            for (size_t i = 0; i < layer.size(); ++i) x[i] += g * layer[i];
+        };
+        mix(slowed(takes[k], c.weight_scale), c.weight_level);
+        mix(slowed(jets[k], c.roar_scale), c.roar_level);
         x = peaking(std::move(x), c.formant_hz, c.formant_db, c.formant_q);
         x = shelf(shelf(std::move(x), false, 160, c.low_db), true, 3000, c.high_db);
+        // The crack is an N-shaped pulse like a real one, added after the tone shaping so it stays clean.
+        if (c.snap_level > 0) {
+            const double n = c.snap_ms / 1000 * kRate * (0.9 + 0.2 * uniform(rng));
+            for (int i = 0; i < n; ++i) x[i] += c.snap_level * peak * (1 - 2 * i / n);
+        }
         // The thump starts high and drops. Its pitch wanders and half of it is low noise: a clean tone sounds like a drum machine.
-        double phase = 0, wander = 0;
+        if (x.size() < 9 * c.thump_seconds * kRate) x.resize(size_t(9 * c.thump_seconds * kRate), 0.0);
+        double phase = 0, wander = 0, loud = 1e-12;
         Signal rumble(x.size());
         for (auto& v : rumble) v = gaussian(rng);
         rumble = filtered(filtered(std::move(rumble), false, 1.8 * c.thump_hz), true, 0.5 * c.thump_hz);
-        double loud = 1e-12;
         for (double v : rumble) loud += v * v;
         loud = std::sqrt(loud / rumble.size());
         for (size_t i = 0; i < x.size(); ++i) {
@@ -717,7 +677,7 @@ void add_character(Takes& takes, const Character& c, Rng& rng) {
             phase += 2 * kPi * c.thump_hz * (1 + 1.6 * std::exp(-s / 0.012)) * (1 + 0.5 * wander) / kRate;
             x[i] += c.thump_level * peak * std::min(1.0, s / 0.0015) * std::exp(-s / c.thump_seconds) * (0.5 * std::sin(phase) + 0.5 * rumble[i] / loud);
         }
-        t = std::move(x);
+        takes[k] = std::move(x);
     }
 }
 
@@ -763,7 +723,7 @@ Crack crack(const Gun& g, double v0, Vec gun, Vec ear) {
 
 // Gunshots overload microphones and preamps, and engineers then pull the tail up. That is the sound people know.
 struct Recorder { std::string name; double overload_db, ratio, threshold, release, high_pass, low_pass, weight_db, finish_db; };
-const Recorder kGameRecorder = {"game", 22, 3.0, 0.08, 0.10, 28, 9000, 0, 14};  // punchy, but leaves room for each gun's tone
+const Recorder kGameRecorder = {"game", 24, 3.6, 0.06, 0.11, 28, 8500, 0, 16};  // punchy, but leaves room for each gun's tone
 const std::vector<Recorder> kRecorders = {
     {"natural",  12, 2.5, 0.08, 0.16, 35, 9000, 0, 11},   // close to an untreated field recording
     {"produced", 26, 4.0, 0.05, 0.11, 30, 5500, 7, 20},   // driven hard, tail pulled up, extra low end: the film and game sound
@@ -857,7 +817,7 @@ void add_at(Signal& to, const Signal& from, size_t at, double gain = 1) {
 }
 
 // One simulated round. Every seed gives a slightly different charge, burn rate, jet and action.
-struct Shot { Takes takes; Signal blast, jet, action; Exit exit; };
+struct Shot { Takes takes, jets; Signal blast, jet, action; Exit exit; };
 
 Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed) {
     Rng rng(seed * 7919 + uint32_t(std::hash<std::string>{}(g.name)));
@@ -884,6 +844,7 @@ Shot fire(const Gun& g, double A, double nominal_burn, uint32_t seed) {
             if (j + 1 < s.blast.size()) s.takes[k][i] = s.blast[j] + (at - j) * (s.blast[j + 1] - s.blast[j]);
             s.takes[k][i] += i > 6 ? noise[i - 6] : 0;
         }
+        s.jets[k] = noise;
     }
     return s;
 }
@@ -899,16 +860,13 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
     std::vector<Shot> shots;
     for (int i = 0; i < (automatic ? std::max(4, variants) : variants); ++i) shots.push_back(fire(g, A, burn, seed + i));
     const Character* character = nullptr;
-    std::vector<Mechanism> mechanisms;
     if (game) {
         for (auto& n : kCharacters) if (n.gun == g.name) character = &n.c;
         if (!character) { printf("%s has no game character yet: add it to kCharacters\n", g.name.c_str()); return; }
         for (size_t i = 0; i < shots.size(); ++i) {
             Rng rng((seed + i) * 104729 + 11);
-            add_character(shots[i].takes, *character, rng);
-            mechanisms.push_back(mechanism(g.name, rng));
+            add_character(shots[i].takes, shots[i].jets, *character, rng);
         }
-        if (!mechanisms[0].cycle.empty()) { const Signal n = normalized(mechanisms[0].cycle); write_wav(dir / (g.name + "_cycle.wav"), {&n}); }
     }
     const Exit& ex = shots[0].exit;
     const double blast_peak = peak_of(shots[0].blast), extra_db = std::max(0.0, 20 * std::log10(blast_peak / kReferenceBlast));
@@ -920,6 +878,7 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
     auto suffix = [](int i) { return i ? "_v" + std::to_string(i + 1) : std::string(); };
     for (int i = 0; i < variants; ++i)
         for (auto [label, layer] : {std::pair{"blast", &shots[i].blast}, {"jet", &shots[i].jet}, {"action", &shots[i].action}}) {
+            if (game && layer == &shots[i].action) continue;
             const Signal n = normalized(*layer);
             write_wav(dir / (g.name + "_dry_" + label + suffix(i) + ".wav"), {&n});
         }
@@ -980,15 +939,13 @@ void render_gun(const Gun& g, const std::vector<std::string>& envs, const std::v
                                 if (const size_t at = r.start + size_t(0.004 * kRate) + i; at < c.size()) gain[at] += boost * std::exp(-double(i) / (0.007 * kRate));
                         for (size_t i = 0; i < c.size(); ++i) c[i] *= gain[i];
                     }
-                    // The mechanism goes on top of the finished shot, or the blast would bury it.
-                    if (!far) for (const Round& r : rounds) {
-                        const Signal moving = normalized(mechanisms[r.shot - shots.data()].moving);
-                        for (int ear = 0; ear < 2; ++ear) add_at(mix[ear], moving, r.start + size_t(0.005 * kRate) + ear * 7, 0.89 * character->action_level * (ear ? 0.8 : 1.0));
-                    }
                     // Set the gun's place in the order of power. Peaks that no longer fit are rounded off.
                     double energy = 0;
-                    const size_t begin = size_t(0.005 * kRate), window = size_t(0.2 * kRate);
-                    for (auto& c : mix) for (size_t i = begin; i < begin + window && i < c.size(); ++i) energy += c[i] * c[i];
+                    const size_t begin = size_t(0.005 * kRate), window = size_t(0.4 * kRate);
+                    for (auto& c : mix) {  // bass carries energy but little loudness, so measure without it
+                        const Signal heard = filtered(c, true, 250);
+                        for (size_t i = begin; i < begin + window && i < c.size(); ++i) energy += heard[i] * heard[i];
+                    }
                     const double gain = std::pow(10, character->loudness_db / 20) / std::sqrt(energy / (2 * window));
                     for (auto& c : mix) for (double& v : c) {
                         const double x = v * gain, m = std::fabs(x);
