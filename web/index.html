@@ -115,15 +115,18 @@ const read=line=>{const [gun,...w]=line.trim().split(/[\s,]+/);if(!GUNS[gun])ret
 const starts=gun=>STARTS.filter(s=>s[1].split(' ')[0]===gun);
 // the starting point these settings are, if they are one
 const named=(o,g)=>starts(g).find(s=>JSON.stringify({...read(s[1]).o,world:1})===JSON.stringify({...clean(o,g),world:1}))?.[0];
+const label=s=>s+': '+(named(S.set[S.gun][s],S.gun)||'your changes');
 function restore(saved){S=Object.assign(fresh(),saved&&typeof saved==='object'?saved:{});if(!GUNS[S.gun])S.gun='rifle_308';if(!PLACES[S.place])S.place='field';if(!STEPS.includes(S.dist))S.dist=5;S.out=Object.fromEntries(Object.entries(PICK).map(([k,[,o]])=>[k,String(S.out?.[k])in o?String(S.out[k]):({guns:'one',far:'here',shots:'3',echo:'on',level:'heard'})[k]]));
  const old=S.set||{},at=S.at||{};if(!(S.v>=2))for(const g in old)for(const s in old[g])if(old[g][s]?.drop===18)delete old[g][s].drop;
- // a gun nobody touched here before "My guns" existed gets those settings; a tuned one is left alone
+ // a gun nobody touched here before "Your original" existed gets those settings; a tuned one is left alone
  if(!(S.v>=3))for(const g in GUNS)if(old[g]){const like=(o,names,...more)=>[...starts(g).filter(s=>names.includes(s[0])).map(s=>s[1]),...more].some(t=>JSON.stringify(read(t).o)===JSON.stringify(clean(o,g)));
   if(like(old[g].A,['Realistic'],g)&&like(old[g].B,['Punchy','Boom'],'shotgun_12_bird punch=6 weight=5 length=0.08 spread=0.4 echo=-4')){delete old[g];at[g]='A'}}
- // "Refined" arrived later: it goes beside "My guns", but only over settings that a button brings back
- if(!(S.v>=4))for(const g in GUNS)if(old[g])for(const[here,there]of['AB','BA'])if(named(old[g][here],g)==='My guns'&&named(old[g][there],g)){old[g][there]=read(starts(g)[1][1]).o;break}
+ // "Claude's version" arrived later: it goes beside "Your original", but only over settings that a button brings back
+ if(!(S.v>=4))for(const g in GUNS)if(old[g])for(const[here,there]of['AB','BA'])if(named(old[g][here],g)==='Your original'&&named(old[g][there],g)){old[g][there]=read(starts(g)[1][1]).o;break}
+ // always the same way round: "Your original" in A, "Claude's version" in B. Which one is switched on stays as it was
+ if(!(S.v>=5))for(const g in GUNS)if(old[g]&&named(old[g].A,g)==="Claude's version"&&named(old[g].B,g)==='Your original'){old[g]={A:old[g].B,B:old[g].A};at[g]=at[g]==='B'?'A':'B'}
  S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
-const kept=()=>({...S,v:4,set:Object.fromEntries(Object.keys(GUNS).map(g=>[g,Object.fromEntries(['A','B'].map(s=>[s,Object.fromEntries(Object.entries(S.set[g][s]).filter(([n,v])=>v!==mid(n,g)))]))]))});
+const kept=()=>({...S,v:5,set:Object.fromEntries(Object.keys(GUNS).map(g=>[g,Object.fromEntries(['A','B'].map(s=>[s,Object.fromEntries(Object.entries(S.set[g][s]).filter(([n,v])=>v!==mid(n,g)))]))]))});
 const save=()=>{try{localStorage.setItem('gunchamber-workbench',JSON.stringify(kept()))}catch{}};
 const cur=(g=S.gun)=>S.set[g][S.at[g]];
 const recipe=(g=S.gun)=>[g,...Object.entries(cur(g)).filter(([n,v])=>v!==mid(n,g)).map(([n,v])=>n+'='+ +v.toFixed(3))].join(' ');
@@ -145,7 +148,10 @@ function play(m,at=0,vary=0){const b=ctx.createBuffer(2,m.n,48000);for(const c o
  const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=b;s.playbackRate.value=1+vary*.015*(2*Math.random()-1);const v=10**(vary*.5*(2*Math.random()-1)/20);
  // each shot fades the one before it, so shots never pile up into distortion
  const t=ctx.currentTime+at;g.gain.setValueAtTime(v*.98,t);s.connect(g).connect(window.__out??=ctx.createGain());window.__out.connect(ctx.destination);s.start(t);const me={s,g};playing.push(me);s.onended=()=>{playing=playing.filter(q=>q!==me)};return m}
-async function one(vary){wake();const mine=++turn;try{const m=await sound();if(mine!==turn)return;stop();play(m,0,vary);show(m)}catch(e){fail(e)}}
+async function one(vary){wake();const mine=++turn;
+ // name the new one at once and silence the old one, so the label never belongs to a different sound
+ stop();$('now').textContent=`${GUNS[S.gun]}, ${label(S.at[S.gun])}. Getting it ready…`;
+ try{const m=await sound();if(mine!==turn)return;play(m,0,vary);show(m)}catch(e){fail(e)}}
 // The distance controls compare near with far, so that is what they play.
 const said=(g,d)=>{if(S.place==='urban')d=Math.min(d,STREET);return GUNS[g]+', '+far(d).toLowerCase()+(d>=reach(g)?', out of earshot':'')};
 const hear=n=>{if(!FAR.includes(n))return refresh(true);const distant=S.dist>50?S.dist:Math.round(OWN[S.gun].carry*S.world*.5);
@@ -153,9 +159,9 @@ const hear=n=>{if(!FAR.includes(n))return refresh(true);const distant=S.dist>50?
 async function row(list,say,most=1.9){wake();const mine=++turn;stop();for(const[g,d]of list){try{const m=await sound(g,d);if(mine!==turn)return;const longest=Math.min(most,m.n/48000);play(m);draw(m);$('now').textContent=say(g,d);await new Promise(r=>setTimeout(r,longest*1000));if(mine!==turn)return;stop()}catch(e){return fail(e)}}refresh(false)}
 const fail=e=>{$('now').textContent='That did not work: '+e.message};
 const far=d=>d?d+' m away':'At the gun';
-function show(m){draw(m);if((S.place==='urban'?Math.min(S.dist,STREET):S.dist)>=reach()){$('now').textContent=`Out of earshot. The ${GUNS[S.gun]} carries ${Math.round(reach())} m.`;return}$('now').textContent=`${GUNS[S.gun]}, version ${S.at[S.gun]}. Bullet ${Math.round(m.facts[0])} m/s, ${Math.round(m.facts[1]/1e6)} MPa left at the muzzle.`}
+function show(m){draw(m);if((S.place==='urban'?Math.min(S.dist,STREET):S.dist)>=reach()){$('now').textContent=`Out of earshot. The ${GUNS[S.gun]} carries ${Math.round(reach())} m.`;return}$('now').textContent=`${GUNS[S.gun]}, ${label(S.at[S.gun])}. Bullet ${Math.round(m.facts[0])} m/s, ${Math.round(m.facts[1]/1e6)} MPa left at the muzzle.`}
 // While a slider moves, only the newest position is computed.
-async function refresh(sing){if(busy){next={sing:sing||next?.sing};return}busy=true;try{if(sing)await one(0);else{const m=await sound();show(m)}}catch(e){fail(e)}busy=null;if(next){const n=next;next=null;refresh(n.sing)}}
+async function refresh(sing){if(busy){next={sing:sing||next?.sing};return}busy=true;try{if(sing)await one(0);else{const now=()=>[recipe(),S.place,S.dist].join(),was=now(),m=await sound();if(now()===was)show(m)}}catch(e){fail(e)}busy=null;if(next){const n=next;next=null;refresh(n.sing)}}
 
 function draw(m){shown=m;const c=$('wave'),w=c.clientWidth,h=c.clientHeight,k=devicePixelRatio||1;if(!w)return;c.width=w*k;c.height=h*k;const x=c.getContext('2d');x.scale(k,k);x.fillStyle='#15130f';const span=Math.min(m.n,48000*1.5);
  for(let i=0;i<w;i++){let p=0;for(let j=Math.floor(i*48000*1.5/w),e=(i+1)*48000*1.5/w;j<e&&j<span;j++)p=Math.max(p,Math.abs(m.x[j]));const y=Math.max(.5,Math.sqrt(p)*h/2);x.fillRect(i,h/2-y,1,2*y)}
@@ -210,7 +216,7 @@ function paint(){const o=cur(),slot=S.at[S.gun];
  $('k-spread').hidden=S.gun!=='shotgun_12_bird';$('k-spread').style.display=S.gun!=='shotgun_12_bird'?'none':'';
  $('dist').value=STEPS.indexOf(S.dist);$('metres').textContent=S.place==='urban'&&S.dist>STREET?STREET+' m (street end)':far(S.dist);$('dist').setAttribute('aria-valuetext',$('metres').textContent);
  $('auto').checked=S.auto;$('copyslot').textContent=slot==='A'?'Copy A over B':'Copy B over A';$('undo').disabled=!undo.length;
- for(const s of'AB')$('slot'+s).textContent=s+': '+(named(S.set[S.gun][s],S.gun)||'your own');
+ for(const s of'AB')$('slot'+s).textContent=label(s);
  if(painted!==S.gun){painted=S.gun;$('starts').innerHTML='<span>Start again from</span>'+starts(S.gun).map((s,i)=>`<button id="start-${i}">${s[0]}</button>`).join('');starts(S.gun).forEach((s,i)=>$('start-'+i).onclick=()=>{remember(JSON.stringify(cur()));S.set[S.gun][S.at[S.gun]]={...read(s[1]).o,world:S.world};paint();one(0)})}
  if(document.activeElement!==$('text'))$('text').value=recipe();
  chart();if($('out-guns-one'))offer();save()}
