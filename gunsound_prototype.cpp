@@ -2242,18 +2242,29 @@ private:
             if (d.length > 0.01) {
                 // The gas keeps burning: copies of the gun's own jet, one after another, slowing down as it cools. Because it
                 // is made of the jet it has the gun's colour, and keeps some treble instead of becoming a rumble.
-                Signal body(size_t(2 * d.length * kRate) + 1, 0.0);
+                // The overload later holds the level up, so gas that stops while it seems faint is heard being cut off. It has to
+                // die away completely: evenly at first, then faster and faster.
+                constexpr double kEven = 1.2, kGone = 3.2;  // times `length`
+                Signal body(size_t(kGone * d.length * kRate) + 1, 0.0);
                 own.seed(voice_of(g.name) + 5 + k);
-                for (double t = 0; t < 1.6 * d.length; t += -std::log(uniform(own)) / 500) {
-                    const Signal& jet = s.jets[size_t(uniform(own) * kTakes) % kTakes];
-                    const double slow = d.size * (2.5 + 2.5 * t / d.length), level = gaussian(own) * std::pow(10, -t / d.length);
-                    const size_t at = size_t(t * kRate), n = std::min(size_t(jet.size() * slow), body.size() - at);
-                    for (size_t i = 0; i + 1 < n; ++i) {
-                        const double from = i / slow;
-                        const size_t j = size_t(from);
-                        if (j + 1 < jet.size()) body[at + i] += level * (jet[j] + (from - j) * (jet[j + 1] - jet[j]));
+                auto burn = [&](Rng& rng, double t, double until, double each_second) {
+                    for (; t < until * d.length; t += -std::log(uniform(rng)) / each_second) {
+                        const Signal& jet = s.jets[size_t(uniform(rng) * kTakes) % kTakes];
+                        const double age = t / d.length, late = std::max(0.0, age - kEven);
+                        const double slow = d.size * (2.5 + 2.5 * age), level = gaussian(rng) * std::sqrt(500 / each_second) * std::pow(10, -age - 0.4 * late * late);
+                        const size_t at = size_t(t * kRate), n = std::min(size_t(jet.size() * slow), body.size() - at);
+                        for (size_t i = 0; i + 1 < n; ++i) {
+                            const double from = i / slow;
+                            const size_t j = size_t(from);
+                            if (j + 1 < jet.size()) body[at + i] += level * (jet[j] + (from - j) * (jet[j + 1] - jet[j]));
+                        }
                     }
-                }
+                    return t;
+                };
+                const double t = burn(own, 0, 1.6, 500);
+                Rng rest = own;  // so that how long the gas burns does not change the pellets below
+                burn(rest, t, kGone - 0.3, 110);  // slow, quiet noise needs fewer pieces
+                for (size_t i = 0, n = size_t(0.4 * d.length * kRate); i < n && i < body.size(); ++i) body[body.size() - 1 - i] *= double(i) / n;
                 body = filtered(std::move(body), false, 2400 / d.size);
                 double energy = 0;
                 const size_t early = std::min(body.size(), size_t(0.5 * d.length * kRate));
