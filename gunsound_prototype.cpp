@@ -772,12 +772,10 @@ Scene scenery(const std::string& name, Vec gun, Vec ear, bool directional, doubl
     };
     if (name == "field") {
         s.ground(0.75); rough_ground(0.03);
-        objects(s, 0.9, 5, 14, 0.5, 0.15, rng);
-        objects(s, 12, 70, 12, 2.5, 1.0, rng);
-        objects(s, 35, 150, 60, 9, 2.5, rng);
-        trees(s, 10, 40, 8000, 0.08, 85, 0, all, rng);
-        trees(s, 32, 260, 200000, 0.5, 85, 0, all, rng);
-        ridge(s, 0.3, 2.4, 230, 260, 60, 100000, 0.6, rng);
+        objects(s, 0.9, 5, 14, 0.25, 0.15, rng);
+        // Nothing big stands here, so no echo can be told apart. Thin scrub in every direction, further and further out, lets
+        // the shot roll away. A bare plain would give no tail at all, and every gun would sound small.
+        trees(s, 25, 590, 200000, 0.35, 130, 0, all, rng);
     } else if (name == "forest") {
         s.ground(0.6); rough_ground(0.03);
         objects(s, 0.9, 5, 14, 0.5, 0.15, rng);

@@ -73,7 +73,7 @@ textarea{width:100%;font:16px/1.45 ui-monospace,Menlo,Consolas,monospace;padding
 {
 const $=id=>document.getElementById(id);
 const GUNS={rifle_308:'.308 rifle',sniper_50:'.50 cal',shotgun_12_bird:'Birdshot',pistol_9mm:'9 mm'};
-const PLACES={field:'Field',forest:'Forest',valley:'Valley',urban:'Street'},STREET=130;
+const PLACES={field:'Open field',forest:'Forest',valley:'Valley',urban:'Street'},STREET=130;
 const STEPS=[0,2,5,10,25,50,100,150,200,250,300,400,500,650,800,1000,1200,1500,2000,3000];
 const db=v=>(v>0?'+':'')+v+' dB',times=v=>v.toFixed(2)+' ×',percent=v=>Math.round(v*100)+'%';
 // name: label, what turning it up does, step, how to write the value
