@@ -2240,17 +2240,23 @@ private:
             if (d.length > 0.01) {
                 // The gas keeps burning: copies of the gun's own jet, one after another, slowing down as it cools. Because it
                 // is made of the jet it has the gun's colour, and keeps some treble instead of becoming a rumble.
-                // The overload later holds the level up, so gas that stops while it seems faint is heard being cut off. It has to
-                // die away completely: evenly at first, then faster and faster.
-                constexpr double kEven = 1.2, kGone = 3.2;  // times `length`
+                // To be heard fading evenly it must not fade evenly here. The overload and the compressor later hold it up until it
+                // is about 50 dB down, and from there on every dB counts in full: so first faster and faster, then slowly.
+                constexpr double kEven = 1.2, kFree = 50, kSlow = 13, kGone = 5.2;  // times `length`; dB; dB per `length`; times `length`
+                const double free_from = kEven + (std::sqrt(400 + 32 * (kFree - 20 * kEven)) - 20) / 16;
+                auto down = [&](double age) {
+                    const double late = std::max(0.0, age - kEven);
+                    return age < free_from ? 20 * age + 8 * late * late : kFree + kSlow * (age - free_from);
+                };
                 Signal body(size_t(kGone * d.length * kRate) + 1, 0.0);
                 own.seed(voice_of(g.name) + 5 + k);
-                auto burn = [&](Rng& rng, double t, double until, double each_second) {
+                auto burn = [&](Rng& rng, double t, double until, double each_second, const std::array<size_t, kTakes>& used) {
                     for (; t < until * d.length; t += -std::log(uniform(rng)) / each_second) {
-                        const Signal& jet = s.jets[size_t(uniform(rng) * kTakes) % kTakes];
-                        const double age = t / d.length, late = std::max(0.0, age - kEven);
-                        const double slow = d.size * (2.5 + 2.5 * age), level = gaussian(rng) * std::sqrt(500 / each_second) * std::pow(10, -age - 0.4 * late * late);
-                        const size_t at = size_t(t * kRate), n = std::min(size_t(jet.size() * slow), body.size() - at);
+                        const size_t which = size_t(uniform(rng) * kTakes) % kTakes;
+                        const Signal& jet = s.jets[which];
+                        const double age = t / d.length;
+                        const double slow = d.size * (2.5 + 2.5 * std::min(age, 3.0)), level = gaussian(rng) * std::sqrt(500 / each_second) * std::pow(10, -down(age) / 20);
+                        const size_t at = size_t(t * kRate), n = std::min(size_t(used[which] * slow), body.size() - at);
                         for (size_t i = 0; i + 1 < n; ++i) {
                             const double from = i / slow;
                             const size_t j = size_t(from);
@@ -2259,10 +2265,16 @@ private:
                     }
                     return t;
                 };
-                const double t = burn(own, 0, 1.6, 500);
+                std::array<size_t, kTakes> whole, loud;  // samples of each jet, and those before its last faint trail
+                for (int j = 0; j < kTakes; ++j) {
+                    whole[j] = loud[j] = s.jets[j].size();
+                    const double faint = 0.02 * peak_of(s.jets[j]);
+                    while (loud[j] > 1 && std::fabs(s.jets[j][loud[j] - 1]) < faint) --loud[j];
+                }
+                const double t = burn(own, 0, 1.6, 500, whole);
                 Rng rest = own;  // so that how long the gas burns does not change the pellets below
-                burn(rest, t, kGone - 0.3, 110);  // slow, quiet noise needs fewer pieces
-                for (size_t i = 0, n = size_t(0.4 * d.length * kRate); i < n && i < body.size(); ++i) body[body.size() - 1 - i] *= double(i) / n;
+                burn(rest, t, kGone, 300, loud);  // slow, quiet noise needs less
+                for (size_t i = 0, n = size_t(d.length * kRate); i < n && i < body.size(); ++i) body[body.size() - 1 - i] *= double(i) / n;
                 body = filtered(std::move(body), false, 2400 / d.size);
                 double energy = 0;
                 const size_t early = std::min(body.size(), size_t(0.5 * d.length * kRate));
