@@ -2305,24 +2305,29 @@ private:
     }
 };
 
-// Where to begin with a gun. "My guns" is what the game uses, tuned by ear. "Realistic" is the simulation as it is. The
-// others are suggestions.
+// Where to begin with a gun. "My guns" is what the game uses, tuned by ear. "Refined" keeps their
+// character but puts the shot in front of its own echo and squashes less. "Realistic" is the simulation as it is. The others
+// are suggestions.
 struct Start { const char *name, *recipe; };
 const std::vector<Start> kStarts = {
     {"My guns",     "rifle_308 bright=12 dirt=6 size=1.38 echo=15 powder=1.6 barrel=0.3 loud=-6 fade=9 air=3.5"},
+    {"Refined",     "rifle_308 punch=5 weight=1 bright=12 dirt=3 size=1.38 echo=8 powder=1.6 barrel=0.3 loud=-6 fade=9 air=3.5"},
     {"Realistic",   "rifle_308"},
     {"Punchy",      "rifle_308 punch=7 weight=3 length=0.10 echo=2"},
     {"Heavy",       "rifle_308 punch=4 weight=7 length=0.22 fire=4 size=1.2 dirt=3 echo=4"},
     {"My guns",     "sniper_50 punch=15 weight=11 length=0.8 fire=3 bright=12 dirt=1.5 echo=10 powder=1.3 barrel=1.05 loud=-0.5 air=2"},
+    {"Refined",     "sniper_50 punch=15 weight=7 body=2 length=0.6 fire=5 bright=12 dirt=-1 echo=6 powder=1.3 barrel=1.05 loud=-1.5 air=2"},
     {"Realistic",   "sniper_50"},
     {"Punchy",      "sniper_50 punch=8 weight=2 length=0.20 size=1.15 echo=4"},
     {"Heavy",       "sniper_50 punch=5 weight=4 loud=-1 length=0.45 fire=5 size=1.45 bright=2 dirt=4 echo=7"},
     {"My guns",     "shotgun_12_bird punch=15 weight=15 body=20 length=0.15 fire=30 bright=-6 size=1.3 spread=0.5 echo=6 powder=1.25 barrel=0.7"},
+    {"Refined",     "shotgun_12_bird punch=12 weight=12 body=19 length=0.15 fire=26 bright=-4 size=1.3 spread=0.45 echo=4 powder=1.25 barrel=0.7 loud=-1"},
     {"Realistic",   "shotgun_12_bird body=0"},
     {"Boom",        "shotgun_12_bird body=13 weight=4 punch=3 length=0.12 size=1.15 dirt=2"},
     {"Blast",       "shotgun_12_bird body=13 fire=8 spread=0.35 length=0.10 punch=4 dirt=4 echo=-2"},
     {"Slam",        "shotgun_12_bird body=10 punch=10 weight=3 length=0.05 spread=0.2 echo=-4 ring=2"},
     {"My guns",     "pistol_9mm"},
+    {"Refined",     "pistol_9mm punch=4 weight=2 body=3 bright=2 size=0.95 echo=-4"},
     {"Realistic",   "pistol_9mm"},
     {"Punchy",      "pistol_9mm punch=8 weight=3 length=0.06 echo=-4"},
     {"Heavy",       "pistol_9mm punch=5 weight=6 length=0.12 fire=3 size=1.15 dirt=3"},

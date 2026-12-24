@@ -113,12 +113,17 @@ const world=w=>{S.world=w;for(const g in GUNS)for(const s of'AB')S.set[g][s].wor
 const fresh=()=>({gun:'rifle_308',place:'field',dist:5,auto:true,world:1,at:{},set:{}});
 const read=line=>{const [gun,...w]=line.trim().split(/[\s,]+/);if(!GUNS[gun])return null;const o={};for(const x of w){const m=/^(\w+)=(-?[\d.]+)$/.exec(x);if(!m||!Number.isFinite(+m[2]))return null;if(m[1]==='fall')continue;if(!KNOBS[m[1]])return null;o[m[1]]=+m[2]}return{gun,o:clean(o,gun)}};
 const starts=gun=>STARTS.filter(s=>s[1].split(' ')[0]===gun);
+// the starting point these settings are, if they are one
+const named=(o,g)=>starts(g).find(s=>JSON.stringify({...read(s[1]).o,world:1})===JSON.stringify({...clean(o,g),world:1}))?.[0];
 function restore(saved){S=Object.assign(fresh(),saved&&typeof saved==='object'?saved:{});if(!GUNS[S.gun])S.gun='rifle_308';if(!PLACES[S.place])S.place='field';if(!STEPS.includes(S.dist))S.dist=5;S.out=Object.fromEntries(Object.entries(PICK).map(([k,[,o]])=>[k,String(S.out?.[k])in o?String(S.out[k]):({guns:'one',far:'here',shots:'3',echo:'on',level:'heard'})[k]]));
  const old=S.set||{},at=S.at||{};if(!(S.v>=2))for(const g in old)for(const s in old[g])if(old[g][s]?.drop===18)delete old[g][s].drop;
  // a gun nobody touched here before "My guns" existed gets those settings; a tuned one is left alone
  if(!(S.v>=3))for(const g in GUNS)if(old[g]){const like=(o,names,...more)=>[...starts(g).filter(s=>names.includes(s[0])).map(s=>s[1]),...more].some(t=>JSON.stringify(read(t).o)===JSON.stringify(clean(o,g)));
-  if(like(old[g].A,['Realistic'],g)&&like(old[g].B,['Punchy','Boom'],'shotgun_12_bird punch=6 weight=5 length=0.08 spread=0.4 echo=-4')){delete old[g];at[g]='A'}}S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
-const kept=()=>({...S,v:3,set:Object.fromEntries(Object.keys(GUNS).map(g=>[g,Object.fromEntries(['A','B'].map(s=>[s,Object.fromEntries(Object.entries(S.set[g][s]).filter(([n,v])=>v!==mid(n,g)))]))]))});
+  if(like(old[g].A,['Realistic'],g)&&like(old[g].B,['Punchy','Boom'],'shotgun_12_bird punch=6 weight=5 length=0.08 spread=0.4 echo=-4')){delete old[g];at[g]='A'}}
+ // "Refined" arrived later: it goes beside "My guns", but only over settings that a button brings back
+ if(!(S.v>=4))for(const g in GUNS)if(old[g])for(const[here,there]of['AB','BA'])if(named(old[g][here],g)==='My guns'&&named(old[g][there],g)){old[g][there]=read(starts(g)[1][1]).o;break}
+ S.set={};S.at={};for(const g in GUNS){const st=starts(g);S.set[g]={A:clean(old[g]?.A??read(st[0][1]).o,g),B:clean(old[g]?.B??read(st[1][1]).o,g)};S.at[g]=at[g]==='B'?'B':'A'}world(clean({world:S.world},S.gun).world)}
+const kept=()=>({...S,v:4,set:Object.fromEntries(Object.keys(GUNS).map(g=>[g,Object.fromEntries(['A','B'].map(s=>[s,Object.fromEntries(Object.entries(S.set[g][s]).filter(([n,v])=>v!==mid(n,g)))]))]))});
 const save=()=>{try{localStorage.setItem('gunchamber-workbench',JSON.stringify(kept()))}catch{}};
 const cur=(g=S.gun)=>S.set[g][S.at[g]];
 const recipe=(g=S.gun)=>[g,...Object.entries(cur(g)).filter(([n,v])=>v!==mid(n,g)).map(([n,v])=>n+'='+ +v.toFixed(3))].join(' ');
@@ -205,6 +210,7 @@ function paint(){const o=cur(),slot=S.at[S.gun];
  $('k-spread').hidden=S.gun!=='shotgun_12_bird';$('k-spread').style.display=S.gun!=='shotgun_12_bird'?'none':'';
  $('dist').value=STEPS.indexOf(S.dist);$('metres').textContent=S.place==='urban'&&S.dist>STREET?STREET+' m (street end)':far(S.dist);$('dist').setAttribute('aria-valuetext',$('metres').textContent);
  $('auto').checked=S.auto;$('copyslot').textContent=slot==='A'?'Copy A over B':'Copy B over A';$('undo').disabled=!undo.length;
+ for(const s of'AB')$('slot'+s).textContent=s+': '+(named(S.set[S.gun][s],S.gun)||'your own');
  if(painted!==S.gun){painted=S.gun;$('starts').innerHTML='<span>Start again from</span>'+starts(S.gun).map((s,i)=>`<button id="start-${i}">${s[0]}</button>`).join('');starts(S.gun).forEach((s,i)=>$('start-'+i).onclick=()=>{remember(JSON.stringify(cur()));S.set[S.gun][S.at[S.gun]]={...read(s[1]).o,world:S.world};paint();one(0)})}
  if(document.activeElement!==$('text'))$('text').value=recipe();
  chart();if($('out-guns-one'))offer();save()}
